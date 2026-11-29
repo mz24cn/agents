@@ -1199,8 +1199,8 @@ class InLoopContextCompressor:
     offloads oversized messages to files until the request fits, and otherwise
     reports that it did not fit so the caller refuses the send instead of
     burning a round-trip the provider would reject.  Both entry points share the
-    same rebuild path and the same never-drop-the-pending-round invariants; see
-    ``docs/plan-context-send-guard.md``.
+    same rebuild path and the same invariant: a pass may summarize and reorder
+    history, but it never drops the round the user is waiting on.
     """
 
     def __init__(

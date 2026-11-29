@@ -1,8 +1,9 @@
 """Unit tests for runtime/terminal_env_bridge.py — the env fan-out of the
 terminal mux.
 
-A browser tab keeps ONE ``WS /v1/terminals/ws`` (docs/plan-connection-budget.md)
-and every channel says which environment its PTY lives in.  These tests pin the
+A browser tab keeps ONE ``WS /v1/terminals/ws`` because a second socket would
+eat one of the ~6 connections the browser allows per origin, and every channel
+says which environment its PTY lives in.  These tests pin the
 two invariants that make that safe:
 
 * one parent -> child connection per (tab, environment), however many channels

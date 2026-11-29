@@ -3,9 +3,8 @@
  *
  * The point of the hub is the connection ledger: a browser gives one origin
  * ~6 HTTP/1.1 connections and a WebSocket holds one of them, so one socket per
- * terminal means a few terminals and every ordinary request queues behind them
- * (docs/plan-connection-budget.md).  These tests pin the ledger and the routing
- * that makes sharing safe.
+ * terminal means a few terminals and every ordinary request queues behind them.
+ * These tests pin the ledger and the routing that makes sharing safe.
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { openTerminalChannel, __resetTerminalHubsForTests } from './terminals-mux.js'
@@ -228,8 +227,7 @@ describe('terminal mux hub', () => {
 
   it('keeps ONE socket for the tab no matter how many environments are open', () => {
     // The whole point: an extra environment must not cost the browser a
-    // connection (docs/plan-connection-budget.md), and no child credential may
-    // show up in a socket URL.
+    // connection, and no child credential may show up in a socket URL.
     open('sess-local')
     open('sess-child-a', { envId: 'http://10.0.0.5:7988' })
     open('sess-child-b', { envId: 'tunnel:0123456789abcdef' })

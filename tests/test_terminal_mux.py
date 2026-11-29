@@ -1,8 +1,8 @@
 """Tests for the multiplexed terminal WebSocket (``WS /v1/terminals/ws``).
 
 One socket per browser tab carries every terminal that tab has opened, so N
-terminals cost one of the browser's ~6 per-origin connections instead of N
-(docs/plan-connection-budget.md).  These tests drive the endpoint with a raw
+terminals cost one of the browser's ~6 per-origin connections instead of N.
+These tests drive the endpoint with a raw
 WebSocket client and check the parts that only exist because of the
 multiplexing: per-channel routing, per-channel detach, re-attach reusing the
 same PTY, and the auth gate.

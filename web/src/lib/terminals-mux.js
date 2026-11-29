@@ -4,8 +4,8 @@
 // The browser caps HTTP/1.1 connections per origin at ~6 and a WebSocket
 // counts against that pool, so "one socket per terminal" means a few open
 // terminals and the tab can no longer make ordinary requests — they queue
-// until a socket frees up (docs/plan-connection-budget.md).  The terminal
-// endpoint (`WS /v1/terminals/ws`) multiplexes instead: every frame carries its
+// until a socket frees up.  The terminal endpoint (`WS /v1/terminals/ws`)
+// multiplexes instead: every frame carries its
 // channel id, `{"c": id, "d": chunk}` for PTY output/keystrokes and
 // `{"op": "open"|"input"|"resize"|"close", ...}` for control.
 //

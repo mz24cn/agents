@@ -1,7 +1,7 @@
 """Fan-out of one browser terminal socket to child environments.
 
 A browser tab keeps exactly **one** terminal WebSocket
-(``WS /v1/terminals/ws``, see docs/plan-connection-budget.md): a WebSocket
+(``WS /v1/terminals/ws``): a WebSocket
 counts against the ~6 HTTP/1.1 connections the browser allows per origin, so
 "one socket per terminal" -- and just as much "one socket per environment" --
 leaves the tab's ordinary requests (file panel, navigation, the JSON API)
