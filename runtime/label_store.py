@@ -6,9 +6,11 @@ set_session_labels 维护），tree.json 的标签根（type=labels）由它派�
 标签一个 JSON 文件放在 ``DATA_DIR/labels/`` 下。
 
 聚合语义（对应侧栏标签节点右键菜单）：
-  * 合并该标签下每个会话自身的 summary.md 与 memory.md；未生成的会话以
-    conversation.json 首尾摘录代替；交给 SUMMARY 模型合成一份标签级
-    概要 + 记忆。
+  * 该标签下每个会话的素材按**最终会话时间倒序**装入语料 —— 先装已生成
+    summary.md 与 memory.md 的，预算没用完再为其余会话取 conversation.json 的
+    首尾摘录；语料能有多大由 :mod:`runtime.aggregate_material` 按 SUMMARY 模型的
+    上下文窗口折算（与上下文压缩同一套预算与换算），装配账本记在文档的
+    ``aggregate`` 字段；最后交给 SUMMARY 模型合成一份标签级别概要 + 记忆。
   * 统计这些会话的执行环境、工作区、模型、AI代理、工具集，各取出现次数
     最多的一份作为标签的"相关配置设定"（工具/代理按整组取值统计）。
 """
@@ -23,16 +25,22 @@ import re
 from collections import Counter
 from datetime import datetime
 
-from runtime.common import DATA_DIR
+from runtime import aggregate_material
+from runtime.aggregate_material import build_material, material_budget
+from runtime.common import DATA_DIR, estimate_llm_tokens
 
 logger = logging.getLogger(__name__)
 
-#: 单会话 summary+memory 注入合并语料的字符上限。
-SESSION_BLOCK_LIMIT = 6000
-#: 未生成概要的会话，conversation 首尾各截取的字符数。
-HEAD_TAIL_LIMIT = 1500
-#: 合并语料总上限（超出后按块截断，保证大标签也能一次请求）。
-MERGED_LIMIT = 60000
+#: 素材块的两个尺度已收敂到 :mod:`runtime.aggregate_material`（工作区聚合与标签
+#: 聚合必须同源）；这里保留旧名，避免外部引用断掉。
+SESSION_BLOCK_LIMIT = aggregate_material.SESSION_BLOCK_LIMIT
+HEAD_TAIL_LIMIT = aggregate_material.HEAD_TAIL_LIMIT
+#: LLM 不可用/失败时退化摘要的 token 上限（估算值）。**不能**退回整份语料：语料
+#: 上限是按 SUMMARY 模型窗口折算的（十万 token 级），原样存进文档后「发起新会话」
+#: 会把它当标签上下文注入新会话的 system —— 一次调用失败换来一份永久巨无霸上下文。
+DEGRADED_SUMMARY_TOKENS: int = 2000
+#: 单会话素材装配（语料之外的手动/测试用法）。
+_session_block = aggregate_material.session_block
 
 
 def labels_dir() -> str:
@@ -89,7 +97,7 @@ def rename_label_doc(old_label: str, new_label: str, session_ids=None,
     会把它当标签上下文注入 system）。因此规则按成员集合是否改变来分：
 
       * 成员集合没变（目标标签原本没有别的会话，``membership_changed=False``）
-        → 只是标签名换了：换名搬迁，并按改名后该标签的实际成员刷新
+        → 只是标签名换了：改名搬迁，并按改名后该标签的实际成员刷新
         ``session_ids``/``session_count``。
       * 成员集合变了（目标标签本来就有别的会话，无论它有没有文档）→ 改名的
         会话并进来后，哪一份摘要都覆盖不全：两边都**失效**（删除），下一次
@@ -121,7 +129,7 @@ def rename_label_doc(old_label: str, new_label: str, session_ids=None,
             result["invalidated_target"] = delete_label_doc(new)
         return result
     if result["target_existed"] or membership_changed:
-        # 成员集合变了：目标标签本来就有别的会话时，手心里这份摘要覆盖不全，
+        # 成员集合变了：目标标签本来就有别的会话时，手心这份摘要覆盖不全，
         # 换个名字挂着它同样是错误摘要（只刷 session_ids 也骗不过人：摘要说的
         # 还是原来那批会话）。删掉，让下一次读取触发重算。
         if result["target_existed"]:
@@ -159,54 +167,6 @@ def label_session_ids(session_manager, label: str) -> list[str]:
         if label in labels:
             out.append(str(sid))
     return out
-
-
-def _message_text(content) -> str:
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list):
-        return "\n".join(
-            x.get("text", "") for x in content
-            if isinstance(x, dict) and isinstance(x.get("text"), str)
-        )
-    return ""
-
-
-def _session_block(chats_dir: str, sid: str, title: str) -> str:
-    """单会话素材：概要+记忆；未生成则截取 conversation 首尾。"""
-    session_dir = os.path.join(chats_dir, sid)
-    parts: list[str] = []
-    for fname, key in (("summary.md", "概要"), ("memory.md", "记忆")):
-        try:
-            with open(os.path.join(session_dir, fname), "r", encoding="utf-8") as fh:
-                text = fh.read().strip()
-        except OSError:
-            text = ""
-        if text:
-            parts.append(f"{key}：\n{text}")
-    body = "\n\n".join(parts)
-    if not body:
-        try:
-            with open(os.path.join(session_dir, "conversation.json"),
-                      "r", encoding="utf-8") as fh:
-                conv = json.load(fh)
-        except (OSError, json.JSONDecodeError):
-            conv = {}
-        texts = []
-        for msg in conv.get("messages") or []:
-            if not isinstance(msg, dict):
-                continue
-            text = _message_text(msg.get("content")).strip()
-            if text:
-                texts.append(f"[{msg.get('role')}] {text}")
-        joined = "\n".join(texts)
-        if len(joined) > HEAD_TAIL_LIMIT * 2:
-            joined = (joined[:HEAD_TAIL_LIMIT] + "\n……（中间省略）……\n"
-                      + joined[-HEAD_TAIL_LIMIT:])
-        body = "（该会话未生成概要/记忆，以下为对话首尾摘录）\n" + joined
-    if len(body) > SESSION_BLOCK_LIMIT:
-        body = body[:SESSION_BLOCK_LIMIT] + "……"
-    return f"### 会话 {sid}（{title or sid}）\n{body}"
 
 
 def aggregate_config(chats_dir: str, session_ids: list[str]) -> dict:
@@ -275,11 +235,28 @@ def _parse_llm_pair(raw: str) -> tuple[str, str]:
     return text, ""
 
 
+def _label_prompt(label: str, total: int, covered: int, material: str) -> str:
+    """标签聚合 prompt。``material=""`` 时就是纯骨架 —— 预算要先扣掉它（指令也要
+    在同一个窗口里活下来），口径与压缩路径的 ``overhead`` 一致。"""
+    scope = (f"{total} 个会话" if covered == total
+             else f"{total} 个会话中按最终会话时间倒序纳入的 {covered} 个")
+    return (
+        f"以下是带标签「{label}」的{scope}各自的概要、记忆"
+        "（未生成的会话以对话首尾摘录代替）。请把它们合并成一份该标签级别的"
+        "总概要（覆盖共同主题、演进时间线、关键结论）和一份总记忆（要点条目，"
+        "去重）。只输出一个 JSON 对象，"
+        f'格式为 {{"summary": "...", "memory": "..."}}。\n\n{material}'
+    )
+
+
 def summarize_label(label: str, session_manager, llm=None) -> dict:
     """基于标签下全部会话生成聚合概要/记忆与相关配置，写入 labels 目录。
 
-    ``llm`` 缺省时取 SUMMARY 模型（与标题/分类命名同一模型）。返回完整
-    聚合文档（前端"生成新会话"直接消费）。
+    素材装哪些会话、装多大由 :mod:`runtime.aggregate_material` 决定（按 SUMMARY
+    模型窗口折算的 token 预算 + 最终会话时间倒序 + 已有概要优先）。``llm`` 缺省时
+    取 SUMMARY 模型（与标题/分类命名同一模型）。返回完整聚合文档（前端"发起新
+    会话"直接消费），其中 ``session_ids`` 是成员全集、``aggregate`` 如实记录这份
+    摘要实际覆盖了哪些会话。
     """
     label = str(label or "").strip()
     if not label:
@@ -289,34 +266,27 @@ def summarize_label(label: str, session_manager, llm=None) -> dict:
         raise ValueError(f"no sessions carry label: {label!r}")
     index = session_manager._read_index() or {}
     chats_dir = session_manager.chats_dir
-    blocks = [
-        _session_block(chats_dir, sid,
-                       str((index.get(sid) or {}).get("title") or sid))
-        for sid in sids
-    ]
-    merged = "\n\n".join(blocks)
-    if len(merged) > MERGED_LIMIT:
-        merged = merged[:MERGED_LIMIT] + "\n……（内容过长，已截断）……"
+
+    skeleton = estimate_llm_tokens(_label_prompt(label, len(sids), 0, "")) + 128
+    budget = material_budget(session_manager, overhead_tokens=skeleton)
+    mat = build_material(chats_dir, sids, index, budget["budget_tokens"])
+    prompt = _label_prompt(label, len(sids), len(mat["covered"]), mat["merged"])
 
     summary, memory = "", ""
     if llm is None:
         from runtime.category_tree_builder import make_summary_llm
         llm = make_summary_llm(session_manager)
     if llm is not None:
-        prompt = (
-            f"以下是带标签「{label}」的 {len(sids)} 个会话各自的概要、记忆"
-            "（未生成的会话以对话首尾摘录代替）。请把它们合并成一份该标签级别的"
-            "总概要（覆盖共同主题、演进时间线、关键结论）和一份总记忆（要点条目，"
-            "去重）。只输出一个 JSON 对象，"
-            f'格式为 {{"summary": "...", "memory": "..."}}。\n\n{merged}'
-        )
         try:
             summary, memory = _parse_llm_pair(llm(prompt))
         except Exception as exc:
             logger.warning("label summarize: LLM 失败 (label=%s): %s", label, exc)
-    if not summary:
-        # LLM 不可用/失败：退化为直接拼接，聚合仍可用。
-        summary = merged
+    degraded = not summary
+    if degraded:
+        # LLM 不可用/失败：退化摘要只是"还能读到点东西"，不能等于整份语料 ——
+        # 语料现在是十万 token 级，而它会被当作标签上下文注入新会话的 system。
+        summary = aggregate_material.truncate_to_token_budget(
+            mat["merged"], DEGRADED_SUMMARY_TOKENS)
 
     doc = {
         "label": label,
@@ -326,6 +296,26 @@ def summarize_label(label: str, session_manager, llm=None) -> dict:
         "summary": summary,
         "memory": memory,
         "config": aggregate_config(chats_dir, sids),
+        "aggregate": {
+            "degraded": degraded,
+            "summary_model": budget["model_id"],
+            "model_window": budget["model_window"],
+            "calibration": budget["calibration"],
+            "budget_source": budget["source"],
+            "raw_budget_tokens": budget["raw_budget_tokens"],
+            "overhead_tokens": budget["overhead_tokens"],
+            "budget_tokens": budget["budget_tokens"],
+            "material_tokens": mat["tokens"],
+            "material_chars": mat["chars"],
+            "chars": len(mat["merged"]),
+            "covered_count": len(mat["covered"]),
+            "omitted_count": len(mat["omitted"]),
+            "sessions_with_docs": mat["sessions_with_docs"],
+            "sessions_from_excerpts": mat["sessions_from_excerpts"],
+            "truncated_blocks": mat["truncated_blocks"],
+            "covered_session_ids": mat["covered"],
+            "omitted_session_ids": mat["omitted"],
+        },
     }
     save_label_doc(doc)
     return doc

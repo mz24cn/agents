@@ -209,6 +209,9 @@ _ROUTES: dict[str, list] = {
         (re.compile(r"^/v1/tunnel/parent/status$"), "_handle_tunnel_parent_status", ()),
         (re.compile(r"^/v1/sessions/tree$"), "_handle_session_category_tree", ()),
         (re.compile(r"^/v1/sessions/labels$"), "_handle_label_get", ()),
+        # 工作区聚合（身份 = 规范化 environment + workspace 复合键）：
+        # 文档 + 实时成员 + 强制目标 target（环境不存在时 environment_exists=False）
+        (re.compile(r"^/v1/sessions/workspaces$"), "_handle_workspace_get", ()),
         (re.compile(r"^/v1/sessions$"), "_handle_list_sessions", ()),
         (re.compile(r"^/v1/sessions/search$"), "_handle_search_sessions", ()),
         (re.compile(r"^/v1/sessions/events$"), "_handle_sessions_events", ()),
@@ -278,6 +281,8 @@ _ROUTES: dict[str, list] = {
         (re.compile(r"^/v1/sessions/([^/]+)/flag$"), "_handle_set_session_flag", (urllib.parse.unquote,)),
         (re.compile(r"^/v1/sessions/labels/summarize$"), "_handle_label_summarize", ()),
         (re.compile(r"^/v1/sessions/labels/rename$"), "_handle_rename_label", ()),
+        (re.compile(r"^/v1/sessions/workspaces/summarize$"),
+         "_handle_workspace_summarize", ()),
         (re.compile(r"^/v1/sessions/([^/]+)/regenerate-summary$"), "_handle_regenerate_session_summary", (urllib.parse.unquote,)),
         (re.compile(r"^/v1/sessions/([^/]+)/read$"), "_handle_mark_session_read", (urllib.parse.unquote,)),
         (re.compile(r"^/v1/sessions/([^/]+)/revoke$"), "_handle_revoke_session", (urllib.parse.unquote,)),

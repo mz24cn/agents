@@ -710,6 +710,14 @@ def _compression_prompt_budget(
     return budget
 
 
+#: Public spelling for callers outside this module.  The aggregate summarizers
+#: (label / workspace, see :mod:`runtime.aggregate_material`) must size their
+#: prompt by exactly this rule -- one set of arithmetic for "how much may I send
+#: the summary model", so a label with 400 sessions and a mid-loop compression
+#: can never disagree about what the same model can take.
+compression_prompt_budget = _compression_prompt_budget
+
+
 #: How providers phrase "your request is larger than my context window", where
 #: they state the size they counted, and what to do with that number: all of it
 #: lives in :mod:`runtime.common` next to the token-calibration table and the
@@ -914,6 +922,11 @@ def _truncate_to_token_budget(text: str, token_budget: int) -> str:
     tail = chars // 4
     omitted = len(text) - head - tail
     return f"{text[:head]}\n[... {omitted} characters omitted ...]\n{text[len(text) - tail:]}"
+
+
+#: Same reasoning as :data:`compression_prompt_budget`: whoever has to fit text
+#: into the summary model's window pays for it with the same ruler.
+truncate_to_token_budget = _truncate_to_token_budget
 
 
 _COMPRESSION_PROMPT_HEAD = (

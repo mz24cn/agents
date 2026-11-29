@@ -3472,6 +3472,68 @@ class HandlerApiMixin:
             "doc": doc,
         })
 
+    def _handle_workspace_summarize(self) -> None:
+        """POST /v1/sessions/workspaces/summarize — 生成工作区级概要/记忆/配置。
+
+        body: ``{environment, workspace}``（或 ``{workspace_key: "环境||路径"}``）。
+        **身份是规范化 environment + workspace 复合键**：同名路径在两个环境下是
+        两份文档、两组成员。合并成员会话的概要+记忆（未生成的用首尾摘录），经
+        SUMMARY 模型合成；model/agent/tool 取成员众数，而 environment/workspace
+        由用户选中的节点强制覆盖（节点优先于众数）。结果写入
+        DATA_DIR/workspace_docs/<key>.json。
+        """
+        from runtime import workspace_store
+        session_manager = self.server.session_manager  # type: ignore[attr-defined]
+        body = self._read_json_body()
+        if body is None:
+            return
+        environment, workspace = self._workspace_identity_from_body(body)
+        try:
+            doc = workspace_store.summarize_workspace(session_manager, environment, workspace)
+        except ValueError as exc:
+            self._send_json_error(400, str(exc))
+            return
+        except Exception as exc:
+            logger.warning("workspace summarize failed (%s): %s",
+                           workspace_store.normalize_key(environment, workspace), exc)
+            self._send_json_error(500, "Failed to summarize workspace")
+            return
+        self._send_json_response(200, {"status": "success", "doc": doc})
+
+    def _handle_workspace_get(self) -> None:
+        """GET /v1/sessions/workspaces?environment=…&workspace=… — 工作区聚合视图。
+
+        返回聚合文档（可能缺）+ **实时**成员与节点身份 ``target``：
+        ``target.environment_id``/``environment_exists`` 让调用方在新建会话时把
+        环境+工作区作为强制目标（环境解析不到要明确报错，不能降级本地）。
+        """
+        from runtime import workspace_store
+        from runtime.category_tree_builder import WORKSPACE_KEY_SEP
+        session_manager = self.server.session_manager  # type: ignore[attr-defined]
+        parsed = urllib.parse.urlparse(self.path)
+        params = urllib.parse.parse_qs(parsed.query)
+        environment = (params.get("environment") or [""])[0]
+        workspace = (params.get("workspace") or [""])[0]
+        composite = str((params.get("workspace_key") or [""])[0]).strip()
+        if composite and WORKSPACE_KEY_SEP in composite:
+            environment, _, workspace = composite.partition(WORKSPACE_KEY_SEP)
+        payload = workspace_store.get_workspace_doc(session_manager, environment, workspace)
+        payload["status"] = "success"
+        self._send_json_response(200, payload)
+
+    @staticmethod
+    def _workspace_identity_from_body(body) -> tuple:
+        """从请求体取 (environment, workspace)；支持 ``workspace_key`` 复合键写法。"""
+        from runtime.category_tree_builder import WORKSPACE_KEY_SEP
+
+        data = body if isinstance(body, dict) else {}
+        composite = str(data.get("workspace_key") or "").strip()
+        if composite and WORKSPACE_KEY_SEP in composite:
+            env, _, ws = composite.partition(WORKSPACE_KEY_SEP)
+            return env, ws
+        return (str(data.get("environment") or data.get("remote_env") or ""),
+                str(data.get("workspace") or ""))
+
     def _handle_regenerate_session_summary(self, session_id: str) -> None:
         """POST /v1/sessions/{session_id}/regenerate-summary — 手动重新生成概要和记忆。"""
         self._drain_request_body()   # this endpoint never reads a body

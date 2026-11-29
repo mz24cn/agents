@@ -26,12 +26,15 @@ from __future__ import annotations
 import json
 from typing import Optional
 
-#: 系统消息上的来源标记键。目前只有标签聚合会写它（值为标签名）。
+#: 系统消息上的来源标记键。标签聚合写 ``label_origin``（值为标签名），
+#: 工作区聚合写 ``workspace_origin``（值为规范化 environment+workspace 复合键）。
+#: 两者**互不混用**：工作区来源不会进 source_labels，标签来源不会进工作区。
 LABEL_ORIGIN_KEY = "label_origin"
+WORKSPACE_ORIGIN_KEY = "workspace_origin"
 
 
 def label_origin_of(message) -> str:
-    """返回系统消息的来源标记（无标记返回空串）。
+    """返回系统消息的来源标签标记（无标记返回空串）。
 
     ``True`` 归一化为 ``"label"``，便于调用方只关心"是不是来源消息"。
     """
@@ -43,16 +46,36 @@ def label_origin_of(message) -> str:
     return str(value or "").strip()
 
 
+def workspace_origin_of(message) -> str:
+    """返回系统消息的工作区来源标记（复合键 ``环境||规范化路径``；无标记返回空串）。"""
+    if not isinstance(message, dict):
+        return ""
+    value = message.get(WORKSPACE_ORIGIN_KEY)
+    if isinstance(value, bool):
+        return "workspace" if value else ""
+    return str(value or "").strip()
+
+
 def is_label_system_message(message) -> bool:
-    """是否为带来源标记（标签聚合）的系统消息。"""
+    """是否为带来源标签标记（标签聚合）的系统消息。"""
     return bool(label_origin_of(message))
+
+
+def is_workspace_system_message(message) -> bool:
+    """是否为带工作区来源标记（工作区聚合）的系统消息。"""
+    return bool(workspace_origin_of(message))
+
+
+def is_origin_system_message(message) -> bool:
+    """是否为带任意来源标记（标签 / 工作区聚合）的系统消息。"""
+    return is_label_system_message(message) or is_workspace_system_message(message)
 
 
 def is_plain_system_message(message) -> bool:
     """是否为不带来源标记的系统消息（例如用户自选的提示词模板）。"""
     return isinstance(message, dict) \
         and str(message.get("role") or "") == "system" \
-        and not is_label_system_message(message)
+        and not is_origin_system_message(message)
 
 
 def system_message_identity(message: dict) -> tuple:
@@ -109,7 +132,7 @@ def merge_first_turn_system_messages(messages, injected: Optional[list]) -> list
             continue
         if str(msg.get("role") or "") != "system":
             continue
-        if is_label_system_message(msg):
+        if is_origin_system_message(msg):
             remember(msg)
 
     rest = [m for m in original

@@ -70,6 +70,7 @@ from runtime.session_manager import clean_labels
 from runtime.system_context import (
     is_plain_system_message,
     label_origin_of,
+    workspace_origin_of,
     merge_first_turn_system_messages,
 )
 
@@ -79,6 +80,75 @@ logger = logging.getLogger("runtime.server")
 _MAX_REMOTE_REF_BYTES = 64 * 1024 * 1024
 # 回拉的网络超时（秒）。
 _REMOTE_REF_TIMEOUT = 120.0
+
+
+def _workspace_origin_from_request(body) -> str:
+    """请求里的**来源工作区**复合键（系统消息标记优先，其次 ``body.workspace_origin``）。
+
+    工作区节点"发起新会话"会把选中节点的 ``规范化环境||规范化路径`` 带上来。它与标签
+    来源完全无关（不参与 labels / source_labels 语义），但它是**强制目标**：聚合文档
+    的众数配置只能补 model/agent/tool，不能改写用户选中节点的环境与目录。
+    """
+    for m in (body or {}).get("messages") or []:
+        if isinstance(m, dict) and str(m.get("role") or "") == "system":
+            value = workspace_origin_of(m)
+            if value:
+                return value
+    raw = (body or {}).get("workspace_origin")
+    return raw.strip() if isinstance(raw, str) else ""
+
+
+def _force_body_target(body: dict, field: str, wanted: str, origin: str,
+                       allow_empty: bool = False) -> bool:
+    """把请求体的 ``field`` **强制**为选中节点的目标值；冲突时覆盖并留一条日志。
+
+    节点目标优先于聚合配置：工作区聚合文档的众数只能补 model/agent/tool，
+    不能把会话跑到别的环境/别的目录上。请求体里已经写着的 ``remote_env`` /
+    ``workspace`` 若与选中的节点不一致，**不是**"以请求体为准"，也不是悄悄忽略
+    来源，而是按节点覆盖 + 可查的 warning（要么按用户点的那个节点跑，要么明确
+    报错，不存在第三种）。
+
+    ``allow_empty``：origin 这一侧没有事实时（``local||`` 这种空路径桶）保留请求体
+    已有值 —— 路径为空是"没写"，不是"清空"。环境字段相反：本地节点的
+    ``remote_env=""`` 是**正面事实**（必须在本地执行），必须覆盖。
+    """
+    current = body.get(field)
+    current_text = (current.strip() if isinstance(current, str)
+                    else ("" if current is None else str(current).strip()))
+    want_text = str(wanted or "").strip()
+    if current_text == want_text:
+        return False
+    if not want_text and not allow_empty:
+        return False
+    body[field] = want_text
+    logger.warning("workspace_origin(%s) 与请求体 %s 冲突：按用户选中的节点执行 "
+                   "(%r -> %r)", origin, field, current_text, want_text)
+    return True
+
+
+def _workspace_origin_environment_id(server, env_key: str) -> str:
+    """选中节点的环境键 → 可路由的原始 remote_env；解析不到返回空串（调用方报错）。
+
+    只认 remote_envs.json 里的登记项：会话 meta 里出现过的历史值**不能**当运行环境
+    （连不上子端就转发不了工具），所以刻意不走 workspace_store 的 meta 回退 —— 宁可
+    明确报错，也不静默按本地跑。
+    """
+    from runtime.category_tree_builder import normalize_environment
+
+    manager = getattr(server, "remote_env_manager", None)
+    if manager is None:
+        return ""
+    try:
+        entries = manager.read()
+    except Exception as exc:                       # 读不到登记表 = 无法路由
+        logger.warning("workspace_origin: 读取 remote_envs 失败: %s", exc)
+        return ""
+    for entry in entries or []:
+        if not isinstance(entry, dict):
+            continue
+        if normalize_environment(entry.get("id") or entry.get("url")) == env_key:
+            return str(entry.get("id") or "").strip()
+    return ""
 
 
 def _make_remote_ref_hooks(remote_proxy):
@@ -531,6 +601,40 @@ class HandlerInferMixin:
 
         context_manager = self.server.context_manager  # type: ignore[attr-defined]
 
+        # === 工作区节点发起的新会话：environment+workspace 是**强制目标** ===
+        # 工作区聚合文档只补 model/agent/tool 等众数配置；节点身份不可被众数改写：
+        #   * 环境解析不到 → 明确 400，绝不静默降为本地执行；
+        #   * body 未写 remote_env / workspace → 按选中节点补齐；
+        #   * body 写的是**别的节点**（聚合众数/旧会话污染）→ 按选中节点强制覆盖并
+        #     记一条 warning：不能悄悄在错误的节点上跑这一轮；
+        #   * 只在"创建会话那一次"生效：会话已存在后归属跟着 meta 走（用户可能中途
+        #     换环境/换目录），历史里残留的来源标记不得把会话再钉回原节点；
+        #   * workspace_origin 与标签来源互不相干，不参与 labels 语义。
+        workspace_origin_value = _workspace_origin_from_request(body)
+        if workspace_origin_value and body.get("session_id") == "new":
+            from runtime.category_tree_builder import (
+                LOCAL_ENVIRONMENT_KEY, WORKSPACE_KEY_SEP, normalize_environment)
+
+            env_part, sep, path_part = workspace_origin_value.partition(
+                WORKSPACE_KEY_SEP)
+            if sep:
+                env_key = normalize_environment(env_part)
+                wanted_env = ""
+                if env_key != LOCAL_ENVIRONMENT_KEY:
+                    wanted_env = _workspace_origin_environment_id(self.server,
+                                                                  env_key)
+                    if not wanted_env:
+                        self._send_json_error(
+                            400, "Unknown workspace origin environment: "
+                            f"{str(env_part).strip() or env_key}")
+                        return None
+                # 环境：本地节点的 "" 是正面事实（必须在本地跑），冲突也要覆盖；
+                # 路径：origin 为空是"未指定工作区"桶，不清空请求体已有的目录。
+                _force_body_target(body, "remote_env", wanted_env,
+                                   workspace_origin_value, allow_empty=True)
+                _force_body_target(body, "workspace", path_part.strip(),
+                                   workspace_origin_value)
+
         # Extract workspace from body early and set on thread_local before
         # parsing messages, so <file>...</file> references resolve against the
         # request workspace rather than a stale/default context.
@@ -584,6 +688,8 @@ class HandlerInferMixin:
                     # 标签随创建请求一起落到 index.json，而不是只在 UI 上显示。
                     first_user_msg: Optional[str] = None
                     label_origins: list = []
+                    # 工作区来源（workspace_origin_value）在请求解析早期就已取出并
+                    # 校验过：它可能决定执行环境/目录，不能等到建档时才看一眼。
                     if "messages" in body:
                         for m in body["messages"]:
                             if not isinstance(m, dict):
@@ -603,7 +709,13 @@ class HandlerInferMixin:
                         if origin not in source_labels:
                             source_labels.append(origin)
                     self.server.session_manager.on_session_created(  # type: ignore[attr-defined]
-                        session_id, first_user_msg, source_labels=source_labels
+                        session_id, first_user_msg, source_labels=source_labels,
+                        workspace_origin=workspace_origin_value,
+                        # 建档时就带上**强制后**的执行目标：tree.json 第一刻就挂在选中的
+                        # 节点下，与前端当场本地挂载的位置同一份，不会先挂到进程默认目录
+                        # 等下一次整树重建才归位（那会让前端记的挂载路径失效）。
+                        workspace=body.get("workspace"),
+                        remote_env=remote_env_id,
                     )
                     use_session = True
                 except OSError as exc:
