@@ -58,6 +58,7 @@ export function emptyFacts(sid) {
     flag: '',
     labels: [],
     status: null,
+    createdAt: '',        // 创建时刻（meta/index.json 的 created_at）：月份归属的真源
     source: null,         // 'sse' | 'snapshot' | 'user'
     updatedAt: 0,         // 标题 / 旗标 / 标签的可采信时刻
     statusAt: 0,          // 推理状态的可采信时刻
@@ -82,6 +83,8 @@ export function factsFromRow(row) {
     flag: typeof row.flag === 'string' ? row.flag : '',
     labels: Array.isArray(row.labels) ? row.labels : [],
     status,
+    // 列表行来自 index.json，带 created_at —— 月份归属的真源；没有就留空，不猜
+    createdAt: typeof row.created_at === 'string' ? row.created_at.trim() : '',
   }
 }
 
@@ -136,6 +139,15 @@ export function mergeFacts(existing, patch, opts = {}) {
         changed = true
       }
     }
+  }
+
+  // ---- 创建时刻：一次确定就不再改 ----
+  // 会话的 created_at 不会因为后来的轮次而变化，所以任何来源都不能覆盖已有值；
+  // 月份归属用它（真源），拿不到时调用方退回 sid 前缀，两者都没有就不挂载。
+  const createdAt = typeof patch.createdAt === 'string' ? patch.createdAt.trim() : ''
+  if (createdAt && !next.createdAt) {
+    next.createdAt = createdAt
+    changed = true
   }
 
   // ---- 推理状态：单独按 statusAt + 来源比较 ----

@@ -72,10 +72,19 @@ describe('ChatPage：标签来源随创建会话的请求持久化', () => {
   })
 
   it('首轮系统消息与 source_labels 都走 label-session-request.js（标记不被漏）', () => {
-    expect(source).toMatch(/import \{ buildFirstTurnSystemMessages, sourceLabelsForRequest \} from '\.\.\/\.\.\/lib\/label-session-request\.js'/)
+    // 共享模块里的构造器必须在（允许再带上工作区来源那个 helper，但不许在页面里重写）
+    expect(source).toMatch(/import \{ buildFirstTurnSystemMessages, sourceLabelsForRequest(, workspaceOriginForRequest)? \} from '\.\.\/\.\.\/lib\/label-session-request\.js'/)
     expect(source).toMatch(/return buildFirstTurnSystemMessages\(\{[\s\S]{0,160}origin: systemPromptOrigin,/)
     expect(source).toMatch(/sourceLabelsForRequest\(\{ sessionId, origin: systemPromptOrigin \}\)/)
     expect(source).toMatch(/reqBody\.source_labels = sourceLabels/)
+  })
+
+  it('工作区来源走独立的 workspace_origin，不复用 labels 通道', () => {
+    expect(source).toMatch(/let workspaceOriginKey = \$state\(''\)/)
+    expect(source).toMatch(/workspaceOriginForRequest\(\{ sessionId, originKey: workspaceOriginKey \}\)/)
+    expect(source).toMatch(/reqBody\.workspace_origin = workspaceOrigin/)
+    // 草稿被普通新会话复用时必须清空，否则工作区来源会串到无关会话上
+    expect(source).toMatch(/workspaceOriginKey = ''/)
   })
 })
 
@@ -98,6 +107,24 @@ describe('Sidebar + i18n：标签右键三项与措辞', () => {
     expect(i18n).not.toMatch(/labelNewSession: '生成新会话'/)
     expect(i18n).toMatch(/labelRename: '重命名标签'/)
     expect(i18n).toMatch(/labelRename: 'Rename label'/)
+  })
+
+  it('工作区目录菜单与标签菜单共享措辞、图标与状态行（不是另做一套）', () => {
+    // 菜单块里的两项用的就是标签那两条 i18n key + 同样两个图标字符
+    expect(sidebar).toMatch(/\{#if workspaceMenu\}[\s\S]{0,500}\{t\('labelSummarize'\)\}[\s\S]{0,200}\{t\('labelNewSession'\)\}/)
+    const emoji = sidebar.match(/class="menu-emoji">🧩</g) || []
+    expect(emoji.length, '标签菜单与工作区菜单都用 🧩 这个图标').toBeGreaterThanOrEqual(2)
+    const spark = sidebar.match(/class="menu-emoji">✨</g) || []
+    expect(spark.length, '标签菜单与工作区菜单都用 ✨ 这个图标').toBeGreaterThanOrEqual(2)
+    // 聚合接口只为菜单动作本身服务：取文档 / 触发摘要，都按节点复合键
+    expect(sidebar).toMatch(/sessions\.summarizeWorkspace\(m\.key\)/)
+    expect(sidebar).toMatch(/sessions\.workspaceDoc\(m\.key\)/)
+    // 环境失效要显式报错，不能静默按本地跑
+    expect(sidebar).toMatch(/t\('workspaceEnvInvalid'/)
+    for (const key of ['workspaceEnvInvalid', 'workspaceSummarizeDone', 'workspaceAggregateStale']) {
+      const hits = i18n.match(new RegExp(`^\\s+${key}:`, 'gm')) || []
+      expect(hits, `${key} 应在 zh 与 en 两处各出现一次`).toHaveLength(2)
+    }
   })
 
   it('改名对话框文案：zh/en 两套齐全（缺 en 会静默回落成中文）', () => {

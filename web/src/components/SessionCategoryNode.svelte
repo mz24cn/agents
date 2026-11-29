@@ -3,6 +3,7 @@
   // itself recursively. Import this file under a different name so expanding a
   // category can safely render its child categories in production builds.
   import CategoryNode from './SessionCategoryNode.svelte'
+  import { workspaceDirectoryKey } from '$lib/session-mount.js'
 
   let {
     node,
@@ -13,6 +14,9 @@
     onSelect,
     onOpenTerminalNode,
     onNodeContextmenu,
+    // 外层环境容器（工作区树里环境层带 environment）。旧树（v9）的目录节点自己不带
+    // 环境字段，只有容器带 —— 传下来才能确定「这个目录是哪个环境的」。
+    envContainer = null,
   } = $props()
 
   let path = $derived(node.category || '')
@@ -77,12 +81,17 @@
     if (isTerminalAction && onOpenTerminalNode) onOpenTerminalNode(node, path)
   }
 
+  // 工作区**目录**节点（扁平形态与仍有主题分类副本的形态都算）有聚合菜单；
+  // 工作区根与环境容器不是「一个目录」，workspaceDirectoryKey 返回 null → 不弹菜单。
+  let workspaceDirectory = $derived(Boolean(workspaceDirectoryKey(node, envContainer)))
+
   function handleContextmenu(event) {
     if (!onNodeContextmenu) return
-    // 标签末级节点有自己的菜单（生成概要和记忆 / 生成新会话）；
-    // 终端环境/终端层维持原有的新建/编辑/删除菜单。
+    // 标签末级节点有自己的菜单（生成概要和记忆 / 发起新会话）；工作区目录节点
+    // 用同一套聚合动作；终端环境/终端层维持原有的新建/编辑/删除菜单。
     const isLabelNode = nodeKind === 'label'
-    if (!isLabelNode && !(isTerminalAction && (isTerminalEnv || isTerminalLayer))) return
+    if (!isLabelNode && !workspaceDirectory
+        && !(isTerminalAction && (isTerminalEnv || isTerminalLayer))) return
     event.preventDefault()
     event.stopPropagation()
     onNodeContextmenu(node, path, event)
@@ -123,6 +132,7 @@
           {onSelect}
           {onOpenTerminalNode}
           {onNodeContextmenu}
+          envContainer={nodeKind === 'environment' ? node : envContainer}
         />
       {/each}
     </div>

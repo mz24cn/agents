@@ -576,6 +576,13 @@ export const sessions = {
   // 已有标签时旧标签与目标标签两边一起作废（下次"发起新会话"读不到文档会自动重算，
   // 否则留下的都是缺成员的陈旧摘要）。
   renameLabel:   (from, to)  => request('POST', '/v1/sessions/labels/rename', { from, to }),
+  // workspace 聚合：与标签聚合同一套流程，主体换成「一个执行环境 + 一个 workspace」
+  // 目录（复合身份键 environment||workspace，存 DATA_DIR/workspace_docs/，runtime/
+  // workspace_store.py）。同一路径在两个环境下是两份文档、两组成员，不会串。
+  // 返回 ``{found, target, session_ids, stale, summary, memory, config}``：target 是
+  // 节点强制身份（environment_id / environment_exists），config 只补 model/agent/tool。
+  summarizeWorkspace: (workspaceKey) => request('POST', '/v1/sessions/workspaces/summarize', { workspace_key: workspaceKey }),
+  workspaceDoc:  (workspaceKey) => request('GET', `/v1/sessions/workspaces?workspace_key=${encodeURIComponent(workspaceKey)}`),
   regenerateSummary: (sessionId) => request('POST',   `/v1/sessions/${encodeURIComponent(sessionId)}/regenerate-summary`),
   // workspace：会话当前认定的工作区。服务端以 journal manifest 记录的工作区为准，
   // 这个值只作兜底（manifest 没记 workspace 的老会话）——不传的话服务端会退回

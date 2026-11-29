@@ -12,6 +12,7 @@ import {
   buildFirstTurnSystemMessages,
   isNewSessionRequest,
   sourceLabelsForRequest,
+  workspaceOriginForRequest,
 } from './label-session-request.js'
 
 describe('isNewSessionRequest', () => {
@@ -91,5 +92,51 @@ describe('sourceLabelsForRequest', () => {
     expect(sourceLabelsForRequest({ sessionId: '261127_220924', origin: 'TTS' })).toBeNull()
     expect(sourceLabelsForRequest({ sessionId: null, origin: '' })).toBeNull()
     expect(sourceLabelsForRequest({ sessionId: null })).toBeNull()
+  })
+})
+
+describe('workspace_origin（工作区目录节点发起的新会话）', () => {
+  it('系统消息带 workspace_origin 复合键，不带 label_origin —— 不污染 labels', () => {
+    expect(buildFirstTurnSystemMessages({
+      text: '【工作区聚合概要】…', workspaceOrigin: 'local||/data/alpha',
+    })).toEqual([
+      { role: 'system', content: '【工作区聚合概要】…', workspace_origin: 'local||/data/alpha' },
+    ])
+  })
+
+  it('两个来源互不干涉：标签 + 工作区可以同时带，各自一个标记', () => {
+    const msg = buildFirstTurnSystemMessages({
+      text: 'x', origin: 'TTS', workspaceOrigin: 'srv2:8080||/data/alpha',
+    })[0]
+    expect(msg.label_origin).toBe('TTS')
+    expect(msg.workspace_origin).toBe('srv2:8080||/data/alpha')
+  })
+
+  it('模板形态同样带上标记（模板优先于纯文本的既有语义不变）', () => {
+    const msg = buildFirstTurnSystemMessages({
+      template: { template_id: 'tpl-1' }, workspaceOrigin: 'local||/data/alpha',
+    })[0]
+    expect(msg.prompt_template).toBe('tpl-1')
+    expect(msg.workspace_origin).toBe('local||/data/alpha')
+  })
+
+  it('没有工作区来源时不写该字段（旧行为逐字不变）', () => {
+    expect(buildFirstTurnSystemMessages({ text: 'x', workspaceOrigin: '   ' })).toEqual([
+      { role: 'system', content: 'x' },
+    ])
+    expect(buildFirstTurnSystemMessages({ text: 'x', origin: 'TTS' })).toEqual([
+      { role: 'system', content: 'x', label_origin: 'TTS' },
+    ])
+  })
+
+  it('只在创建会话那一次带 body.workspace_origin；已有会话不再带', () => {
+    expect(workspaceOriginForRequest({ sessionId: null, originKey: 'local||/data/alpha' }))
+      .toBe('local||/data/alpha')
+    expect(workspaceOriginForRequest({ sessionId: 'new', originKey: ' local||/data/alpha ' }))
+      .toBe('local||/data/alpha')
+    expect(workspaceOriginForRequest({ sessionId: '261127_220924', originKey: 'local||/a' })).toBeNull()
+    expect(workspaceOriginForRequest({ sessionId: null, originKey: '' })).toBeNull()
+    // 半截键（没有环境部分）不如不带：让后端明确失败，而不是猜成本地
+    expect(workspaceOriginForRequest({ sessionId: null, originKey: '/data/alpha' })).toBeNull()
   })
 })

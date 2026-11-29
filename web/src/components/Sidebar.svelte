@@ -3,13 +3,24 @@
   import { router, navigate } from '../lib/router.svelte.js'
   import { t } from '../lib/i18n.svelte.js'
   import { sessions, subscribeSessionEvents } from '../lib/api.js'
-  import { sessionRestore, sessionDownload, newSessionCreated, sessionDeleted, sessionForked, currentSession, newSessionRequest, terminalOpen, openSessionLogDir, messageScrollRequest, awaitingUserAnswer, labelSessionRequest } from '../lib/session-state.svelte.js'
+  import { sessionRestore, sessionDownload, newSessionCreated, sessionDeleted, sessionForked, currentSession, newSessionRequest, terminalOpen, openSessionLogDir, messageScrollRequest, awaitingUserAnswer, labelSessionRequest, workspaceSessionRequest } from '../lib/session-state.svelte.js'
   import { sidebarWidth, setSidebarWidth, toggleSidebarCollapsed, collapseSidebar, SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH } from '../lib/sidebar-width.svelte.js'
   import SessionCategoryNode from './SessionCategoryNode.svelte'
   import { locateTerminalEnvNode } from '$lib/terminalChain.js'
   import { parseLabels } from '$lib/labels.js'
   import { SESSION_FLAGS, sessionFlagLabel, sameFlag } from '$lib/session-flags.js'
   import { collectLabelCandidates, appendLabelToList } from '$lib/session-label-candidates.js'
+  import {
+    listPathHoldsNode,
+    monthKey as mountMonthKey,
+    mountSessionInTree,
+    moveRowToHead,
+    keepLocalRow,
+    normalizeEnvironment,
+    workspaceDirectoryKey,
+    workspaceEnvironmentOf,
+  } from '$lib/session-mount.js'
+  import { sessionMetaFacts, frontendDefaultWorkspace } from '$lib/session-env-registry.svelte.js'
   import {
     CLIENT_TOOL_STATUS,
     applyLabelRename,
@@ -56,6 +67,12 @@
   let categoryTreeElement = $state(null)
   let recentSessionView = null
   let categorySessionViews = new Map()
+  // 本地即时挂载过的行：sid -> { at, paths }（paths 是挂载后的 id 路径，用于判断
+  // 「这一份列表是不是它的列表」）。晚到的旧列表快照不能把刚插入的行抹掉。
+  const localMounts = new Map()
+  // 工作区根上的权威默认工作区复合键（后端 default_workspace_key）：空 workspace 的
+  // 本地会话按它归并，前后端同一个值，前端不自己猜默认目录。
+  let workspaceDefaultKey = $state('')
   let directoryTreeScrollTop = 0
   let sessionLoadToken = 0
 
@@ -223,6 +240,122 @@
   }
 
   /**
+   * 「整体列表」（最近会话）按刷新后的样子对齐：后端 list_sessions 按 last_inference_at
+   * 降序（runtime/session_manager.py），会话一活跃（新建 / 新一轮开始 / 派生）就必然排在
+   * 最前。侧边栏不刷新也要按这个效果显示 —— 哪怕它原本不在已加载的那一页里。
+   *
+   * 两处都要改，缺一处都会出现「得刷新页面才看见」：
+   *   * 当前显示的就是整体列表（非目录筛选、非搜索）→ 改 sessionRows；
+   *   * 整体列表的缓存视图 recentSessionView → 在标签/目录节点下发起会话后切回
+   *     「最近会话」用的是这份快照，不改它就还是切换前的旧内容。
+   */
+  function promoteInRecentView(sid, patch = {}) {
+    if (!sid) return
+    const facts = sessionFacts[factKey(sid)]
+    const build = (rows) => {
+      const existing = (rows || []).find(row => row?.session_id === sid)
+      const rest = (rows || []).filter(row => row?.session_id !== sid)
+      const title = patch.title || existing?.title || facts?.title || sid
+      return [{ ...(existing || {}), ...patch, session_id: sid, title }, ...rest]
+    }
+    if (!directoryOpen && !activeSearchQuery) sessionRows = build(sessionRows)
+    if (Array.isArray(recentSessionView?.rows)) {
+      recentSessionView = { ...recentSessionView, rows: build(recentSessionView.rows) }
+    }
+  }
+
+  /** 工作区根上的权威默认工作区键（后端补的字段）；没有就留空，不自己猜。 */
+  function rememberWorkspaceDefaultKey() {
+    for (const root of categoryTree || []) {
+      if (!root || typeof root !== 'object') continue
+      const key = String(root.default_workspace_key || '')
+      if (key && workspaceDefaultKey !== key) workspaceDefaultKey = key
+      if (key) return
+    }
+  }
+
+  /** 挂载用的归属事实：共享事实（created_at）+ 观察过的环境/工作区。 */
+  function mountFactsFor(sid) {
+    const facts = sessionFacts[factKey(sid)] || {}
+    const meta = sessionMetaFacts(sid)
+    const out = {}
+    if (facts.createdAt) out.createdAt = facts.createdAt
+    if (meta) {
+      out.environment = meta.env
+      out.workspace = meta.workspace
+      out.environmentKnown = meta.hasEnv
+      out.workspaceKnown = meta.hasWorkspace
+    }
+    return out
+  }
+
+  /**
+   * 即时挂载：新会话 / 派生会话 / 老会话再开一轮，都当场算出归属并落到
+   * 「工作区目录」与「按创建月份的历史」两棵树上，同时补进已加载的列表与缓存视图。
+   *
+   * 不为此额外请求后端：输入全都来自这一页已经掌握的东西（本轮请求参数、会话 meta、
+   * 创建事件里的 sid、列表行里的 created_at、树事实），规则与后端
+   * ``_apply_session_facts`` 逐条对齐（见 $lib/session-mount.js）。
+   * 拿不到的维度就不挂那一层，绝不猜环境、也不猜当前月份。
+   */
+  function mountSessionLocally(sid, override = {}) {
+    const id = String(sid || '')
+    if (!id) return
+    const merged = { ...mountFactsFor(id), ...override }
+    if (merged.workspaceKnown === undefined && merged.workspace !== undefined) {
+      merged.workspaceKnown = true
+    }
+    if (merged.environmentKnown === undefined && merged.environment !== undefined) {
+      merged.environmentKnown = true
+    }
+    const res = mountSessionInTree(categoryTree, id, {
+      environment: merged.environment ?? '',
+      workspace: merged.workspace ?? '',
+      environmentKnown: merged.environmentKnown === true,
+      workspaceKnown: merged.workspaceKnown === true,
+      month: mountMonthKey({ createdAt: merged.createdAt, sessionId: id }),
+      defaultWorkspaceKey: workspaceDefaultKey,
+      frontendDefaultWorkspace: frontendDefaultWorkspace.path,
+    })
+    if (res.changed) categoryTree = [...categoryTree]
+    rememberWorkspaceDefaultKey()
+    const paths = res.mounted.map(m => m.leafPath || m.path)
+    const prev = localMounts.get(id)
+    localMounts.set(id, { at: Date.now(), paths: [...new Set([...(prev?.paths || []), ...paths])] })
+
+    // 已加载的列表 / 缓存视图：目录列表取子树，祖先节点的列表也看得见这个 sid。
+    // 搜索状态下不改当前搜索结果（命中与否由搜索本身决定），只改缓存。
+    const holds = (listPath) => paths.some(
+      p => listPathHoldsNode(listPath, p))
+    if (directoryOpen && selectedCategory && holds(selectedCategory)) {
+      sessionRows = moveRowToHead(sessionRows, id)
+    }
+    for (const [key, view] of Array.from(categorySessionViews.entries())) {
+      if (!Array.isArray(view?.rows) || !holds(key)) continue
+      categorySessionViews.set(key, { ...view, rows: moveRowToHead(view.rows, id) })
+    }
+    if (!activeSearchQuery && !directoryOpen) {
+      sessionRows = moveRowToHead(sessionRows, id)
+    }
+    // recent 缓存与「当前可见列表」要分开对待：
+    //  * 搜索时可见列表就是搜索结果 —— 命中与否由搜索本身决定，本地挂载不能往里塞；
+    //  * recent 缓存不是搜索结果，它记的是「回到最近视图时该看到什么」。搜索状态一样要更新它，
+    //    否则搜索期间新建 / 再开一轮的会话在切回最近视图时会缺位（搜索条件阻断缓存）。
+    if (Array.isArray(recentSessionView?.rows)) {
+      recentSessionView = { ...recentSessionView, rows: moveRowToHead(recentSessionView.rows, id) }
+    }
+  }
+
+  /** 当前选中的标签叶子节点名（其它模式 / 未选中 / 选中的是标签根 → ''） */
+  function selectedLabelName() {
+    if (viewMode !== 'labels' || !selectedCategory) return ''
+    const labelsRoot = findRootByKind(categoryTree, 'labels')
+    const nodeId = String(selectedCategory).split('/')[1]
+    const node = (labelsRoot?.children || []).find(c => c && String(c.id) === nodeId)
+    return (node?.type || 'category') === 'label' ? String(node?.name || '') : ''
+  }
+
+  /**
    * 标签改名后同步事实层：同一会话在任何分类下都立即显示新标签；目标标签已存在时
    * 按后端的同名合并语义去重（顺序保持不变，列表不跳）。原始行与分类缓存里可能还
    * 残留旧标签（facts 尚未建立时），一并改写。
@@ -260,12 +393,17 @@
   /** 状态事件（SSE 实时事件与 init 快照）→ 权威事实。 */
   function applySessionStatus(sid, status) {
     if (!sid || typeof status !== 'string' || !status) return
+    const wasStreaming = sessionFacts[factKey(sid)]?.status === 'streaming'
     patchFacts(sid, { status }, { kind: 'sse' })
-    // 推理中的新会话：SSE 会早于 newSessionCreated 到达，先补一行占位，标题由
-    // title_update 或随后的列表刷新补全，否则用户看不到"正在推理"的会话。
-    if (status === 'streaming' && !(directoryOpen && selectedCategory)
-        && !sessionRows.some(row => row.session_id === sid)) {
-      sessionRows = [{ session_id: sid, title: sid }, ...sessionRows]
+    // 刚开始推理：SSE 会早于 newSessionCreated 到达，先按「刷新后」的顺序把这一行放进
+    // 整体列表顶端（标题由 title_update 或随后的列表刷新补全），否则用户看不到「正在推理」；
+    // 老会话不在已加载的那一页里时也照样出现 —— 以前只在整体列表可见时补一行，在标签/目录
+    // 节点下发起新一轮就哪儿都看不见，得刷新页面。
+    if (status === 'streaming' && !wasStreaming) {
+      promoteInRecentView(sid)
+      // 老会话再跑一轮：月份按它的真源创建时刻（sid 只是格式有效时备用），
+      // 所以它回到自己那个月份的最前面，而不是被搬到当前月份。
+      mountSessionLocally(sid)
     }
   }
 
@@ -391,10 +529,22 @@
         // Keep those SSE-only rows until a later list response can supply the
         // persisted title and metadata.
         const incomingIds = new Set(incoming.map(entry => entry.session_id))
-        const liveOnly = requestedCategory ? [] : sessionRows.filter(entry =>
+        // 这份响应是在请求发出那一刻取数的：如果期间本地刚把某一行挂载进来
+        // （新建 / 派生 / 老会话再开一轮），后端那时还没有它，晚到的旧快照不能
+        // 把它抹掉。目录筛选下还要确认这一行确实属于这个列表（挂载路径匹配），
+        // 否则会把别的目录的行塞进来。
+        const belongsToList = (entry) => {
+          if (!requestedCategory) return true
+          const mounted = localMounts.get(entry.session_id)
+          if (!mounted?.paths?.length) return false
+          return mounted.paths.some(path => listPathHoldsNode(requestedCategory, path))
+        }
+        const liveOnly = sessionRows.filter(entry =>
           !incomingIds.has(entry.session_id)
           && (entry._status === 'streaming'
-              || sessionFacts[factKey(entry.session_id)]?.status === 'streaming')
+              || sessionFacts[factKey(entry.session_id)]?.status === 'streaming'
+              || keepLocalRow(localMounts, entry.session_id, requestedAt))
+          && belongsToList(entry)
         )
         sessionRows = [...liveOnly, ...incoming]
       }
@@ -517,6 +667,7 @@
     categoryTreePromise = sessions.tree()
       .then(data => {
         categoryTree = data.tree || []
+        rememberWorkspaceDefaultKey()
         if (data.building) {
           // 后端正在后台生成分类树：显示提示并按固定间隔重试，直到 building 消失
           categoryTreeBuilding = true
@@ -1363,8 +1514,48 @@
   let terminalMenu = $state(null)
   let terminalLayerDialog = $state(null)
 
+  /**
+   * 沿 id 链找到目录节点**外层的环境容器**。旧树（v9）里只有容器带 environment，
+   * 目录节点自己不带 —— 不补这一层，远端环境下的目录会被当成 local（跨环境串味）。
+   */
+  function enclosingEnvironmentContainer(path) {
+    let nodes = Array.isArray(categoryTree) ? categoryTree : []
+    let container = null
+    for (const seg of String(path || '').split('/').filter(Boolean)) {
+      const hit = (nodes || []).find(n => n && typeof n === 'object' && String(n.id) === seg)
+      if (!hit) break
+      if ((hit.type || '') === 'environment') container = hit
+      nodes = (hit.children || []).filter(c => c && typeof c === 'object')
+    }
+    return container
+  }
+
+  /**
+   * 环境键 → 可路由的 environment_id。终端根的孩子就是注册表（remote_envs.json）里
+   * 的环境，同一棵树里已经取到了，不用再请求一次：命中即说明环境在登记表里。
+   */
+  function registryEnvIdByKey() {
+    const map = new Map()
+    for (const root of (Array.isArray(categoryTree) ? categoryTree : [])) {
+      if (!root || (root.type || '') !== 'terminal') continue
+      const rows = [root, ...(root.children || [])]
+      for (const n of rows) {
+        if (!n || typeof n !== 'object') continue
+        const key = normalizeEnvironment(n.environment)
+        if (key && typeof n.env_id === 'string' && !map.has(key)) map.set(key, n.env_id)
+      }
+    }
+    return map
+  }
+
   function handleTerminalNodeContextmenu(node, path, event) {
     if (node?.type === 'label') { openLabelNodeMenu(node, event); return }
+    // 工作区**目录**节点：菜单与标签节点同一套（生成概要和记忆 / 发起新会话）。
+    // 扁平形态（children 直接是会话 id）和仍有主题分类副本的形态都算目录节点；
+    // 工作区根与环境容器不是「一个目录」，workspaceDirectoryKey 返回 null → 无菜单。
+    const container = enclosingEnvironmentContainer(path)
+    const workspaceKey = workspaceDirectoryKey(node, container)
+    if (workspaceKey) { openWorkspaceNodeMenu(node, workspaceKey, container, event); return }
     const target = collectTerminalTarget(path)
     if (!target) return
     terminalMenu = {
@@ -1397,6 +1588,119 @@
     labelStatus = { text, error }
     if (labelStatusTimer) clearTimeout(labelStatusTimer)
     labelStatusTimer = setTimeout(() => { labelStatus = null }, 5000)
+  }
+
+  // ── 工作区目录节点的聚合菜单 ────────────────────────────────────────────
+  // 与标签聚合同一套 UI/流程（同一状态行、同样的「先有文档再发起」顺序），只是
+  // 聚合主体换成一个目录：身份是 ``规范化环境||规范化路径`` 复合键，同名路径在两个
+  // 环境下是两份文档、两组成员（后端 workspace_store 同一口径）。
+  let workspaceMenu = $state(null)   // { key, name, env, envId, x, y }
+
+  function openWorkspaceNodeMenu(node, key, container, event) {
+    const env = workspaceEnvironmentOf(node, container)
+    const envKey = env.environment || String(key).split('||')[0] || 'local'
+    // environment_id 只来自登记表（后端 environment_id_for_key 同一口径）：v10 树里
+    // 非本地环境解析不到就是空占位 —— 环境已注销，发起新会话必须明确报错，不能降级到
+    // 本地跑。旧树（v9）没有这个字段：断定不了就不预判，交给后端 target.environment_exists
+    // 与推理入口的 400（同样明确报错，只是晚一步）。
+    const registryId = registryEnvIdByKey().get(envKey)
+    const envId = env.environmentId || registryId || ''
+    workspaceMenu = {
+      key,
+      // 菜单里显示节点自己的名字（末段/去冲突名），路径放 title 里
+      name: String(node.name || node.workspace || key),
+      env: envKey,
+      envId,
+      envIdKnown: env.environmentIdKnown || registryId !== undefined,
+      x: event.clientX,
+      y: event.clientY,
+    }
+  }
+
+  function closeWorkspaceMenu() {
+    if (workspaceMenu) workspaceMenu = null
+  }
+
+  /** 状态行前缀：标签聚合与工作区聚合共用同一条状态，只是措辞不同。 */
+  function aggregateActionPrefix(action) {
+    if (!action) return ''
+    if (action.scope === 'workspace') {
+      return action.kind === 'summarize' ? t('workspaceSummarizing') : t('workspacePreparingNewSession')
+    }
+    return action.kind === 'summarize' ? t('labelSummarizing') : t('labelPreparingNewSession')
+  }
+
+  async function runWorkspaceSummarize() {
+    const m = workspaceMenu
+    closeWorkspaceMenu()
+    if (!m || labelAction) return
+    labelAction = { kind: 'summarize', scope: 'workspace', label: m.name }
+    try {
+      await sessions.summarizeWorkspace(m.key)
+      setLabelStatus(t('workspaceSummarizeDone', { name: m.name }))
+    } catch (err) {
+      setLabelStatus(err?.message || t('workspaceSummarizeFailed'), true)
+    } finally {
+      labelAction = null
+    }
+  }
+
+  /**
+   * 工作区目录「发起新会话」：与标签节点那条流程共享 ——
+   * 取（或先生成）聚合文档，交给 ChatPage 套用概要/记忆与 model/agent/tool 众数配置。
+   * 不同的只有强制目标：环境 + 工作区是这个节点说了算（后端 workspace_target 也是
+   * forced=True，聚合众数不得改写）；环境已注销时明确报错，不带 origin 发起。
+   */
+  async function runWorkspaceNewSession() {
+    const m = workspaceMenu
+    closeWorkspaceMenu()
+    if (!m || labelAction) return
+    if (m.env !== 'local' && m.envIdKnown && !m.envId) {
+      setLabelStatus(t('workspaceEnvInvalid', { env: m.env }), true)
+      return
+    }
+    try {
+      labelAction = { kind: 'new', scope: 'workspace', label: m.name }
+      let doc = null
+      try {
+        doc = await sessions.workspaceDoc(m.key)
+      } catch {
+        doc = null
+      }
+      // 没有文档，或成员已变化（会话增删/改去别的目录）→ 摘要不再覆盖全部成员，
+      // 重新生成后再发起，不把缺口当完整上下文用。
+      if (!doc?.found || !(doc.summary || doc.memory) || doc.stale) {
+        if (doc?.stale) setLabelStatus(t('workspaceAggregateStale'))
+        labelAction = { kind: 'summarize', scope: 'workspace', label: m.name }
+        doc = (await sessions.summarizeWorkspace(m.key))?.doc || null
+        if (!doc) {
+          setLabelStatus(t('workspaceSummarizeFailed'), true)
+          return
+        }
+      }
+      const target = doc.target || {}
+      const workspaceKey = String(target.workspace_key || m.key)
+      // 强制目标：ChatPage 按节点的环境与工作区绑定草稿，聚合众数只补 model/agent/tool
+      const config = { ...(doc.config || {}), workspace: target.workspace ?? '' }
+      if (target.environment_id) config.remote_env_id = target.environment_id
+      else delete config.remote_env_id
+      if (target.environment_exists === false && target.environment && target.environment !== 'local') {
+        setLabelStatus(t('workspaceEnvInvalid', { env: target.environment }), true)
+        return
+      }
+      workspaceSessionRequest.workspaceKey = workspaceKey
+      workspaceSessionRequest.name = m.name
+      workspaceSessionRequest.summary = doc.summary || ''
+      workspaceSessionRequest.memory = doc.memory || ''
+      workspaceSessionRequest.config = config
+      workspaceSessionRequest.token += 1
+      navigate('#/chat')
+      if (window.innerWidth < 1024) collapseSidebar()
+    } catch (err) {
+      setLabelStatus(err?.message || t('workspaceNewSessionFailed'), true)
+    } finally {
+      labelAction = null
+    }
   }
 
   // 生成概要和记忆：合并该标签全部会话的概要/记忆 + 众数配置统计。
@@ -2008,23 +2312,49 @@
       const firstMsg = newSessionCreated.firstUserMessage
       const title = newSessionCreated.title
           || (firstMsg && firstMsg.trim() ? firstMsg.trim() : sid)
-      const exists = sessionList.some(s => s.session_id === sid)
-      if (!exists) {
-        // 动态添加新会话条目到列表顶部。搜索过滤状态下仅当标题/首条消息命中时显示，
-        // 避免破坏当前过滤结果；清空搜索后会正常显示所有会话。
-        const searchable = `${title} ${firstMsg || ''} ${sid}`.toLowerCase()
-        if (!(directoryOpen && selectedCategory) && (!activeSearchQuery || searchable.includes(activeSearchQuery.toLowerCase()))) {
-          sessionRows = [{ session_id: sid, title }, ...sessionRows]
-        }
+      const labels = Array.isArray(newSessionCreated.labels) ? newSessionCreated.labels : null
+      // 归属事实跟着创建事件到（'' = 本地/环境默认目录，null = 没观察过不猜）
+      const env = typeof newSessionCreated.env === 'string' ? newSessionCreated.env : null
+      const ws = typeof newSessionCreated.workspace === 'string' ? newSessionCreated.workspace : null
+      const createdAt = newSessionCreated.createdAt || null
+      // 整体列表：新会话刷新后就在最前，这里不刷新也一样（当前显示目录节点时改缓存视图）。
+      // 搜索过滤状态下不污染当前搜索结果，只改缓存，切回整体列表时自然出现。
+      const searchable = `${title} ${firstMsg || ''} ${sid}`.toLowerCase()
+      if (!activeSearchQuery || searchable.includes(activeSearchQuery.toLowerCase())) {
+        promoteInRecentView(sid, { title, ...(labels ? { labels } : {}) })
+      }
+      // 标签节点下「发起新会话」：后端已把来源标签写进 index.json 并挂到该标签下，
+      // 所以这一行也属于当前正在看的列表；主题分类要等摘要分类、派生会话不带标签，
+      // 这两种情况都只能等下一次列表刷新，不能在这里瞎猜位置。
+      const selectedLabel = labels ? selectedLabelName() : ''
+      if (selectedLabel && labels.includes(selectedLabel)) {
+        const rest = sessionRows.filter(row => row.session_id !== sid)
+        sessionRows = [{ session_id: sid, title, labels: [...labels] }, ...rest]
+        // 标签节点的会话数、以及它刚出现在树上的情形，都靠这次后台刷新对齐
+        void loadCategoryTree(true)
       }
       // 标题走共享事实（条目已由 SSE streaming 事件插过占位行时也要补上真标题）。
-      // 这是 ChatPage 的本地乐观值（首条用户消息），不是服务端事实：kind='local'
-      // 保证它不会冒充"用户手填标题"去挡住后续服务端自动标题。
-      patchFacts(sid, { title }, 'local')
+      // 这条是 ChatPage 的本地乐观值（首条用户消息），不是服务端事实：kind='local'
+      // 保证它不会冒充"用户手填标题"去挡住后续服务端自动标题。标签同理：后端已落盘，
+      // 更晚的列表快照会用它自己的值覆盖。
+      patchFacts(sid, {
+        title,
+        ...(labels ? { labels } : {}),
+        ...(createdAt ? { createdAt } : {}),
+      }, 'local')
+      // 即时挂载到工作区目录 + 创建月份（本地算，不问后端），并补进已加载的列表
+      mountSessionLocally(sid, {
+        environment: env ?? '', workspace: ws ?? '',
+        environmentKnown: env !== null, workspaceKnown: ws !== null,
+      })
       // 重置状态，避免重复处理
       newSessionCreated.sessionId = null
       newSessionCreated.firstUserMessage = null
       newSessionCreated.title = null
+      newSessionCreated.labels = null
+      newSessionCreated.env = null
+      newSessionCreated.workspace = null
+      newSessionCreated.createdAt = null
     }
   })
 
@@ -2038,25 +2368,38 @@
     const title = sessionForked.title || sid
     // 记下「衍生自哪条会话」，条目前显示一个来源标记（本次页面会话内有效）。
     if (parentSid) forkParents.set(sid, parentSid)
-    if (!sessionList.some(s => s.session_id === sid)) {
-      // 与新建会话同样的插入规则：只在「目录视图未启用」且（无搜索词或标题命中）
-      // 时插入，避免破坏当前过滤结果。
-      const searchable = `${title} ${sid}`.toLowerCase()
-      if (!(directoryOpen && selectedCategory) && (!activeSearchQuery || searchable.includes(activeSearchQuery.toLowerCase()))) {
-        sessionRows = [{ session_id: sid, title }, ...sessionRows]
-      }
+    // 与新建会话同一规则：刷新后派生会话就在整体列表最前，这里不刷新也一样。
+    // 搜索过滤状态下只改缓存视图，不污染当前搜索结果。
+    const searchable = `${title} ${sid}`.toLowerCase()
+    if (!activeSearchQuery || searchable.includes(activeSearchQuery.toLowerCase())) {
+      promoteInRecentView(sid, { title })
     }
     // 消费掉信号：失败也消费，避免反复重试同一个 fork 结果。
     // 衍生会话的标题由服务端写进 index.json（title_given=true），按权威事实记录。
-    patchFacts(sid, { title, titleGiven: true }, 'user')
+    patchFacts(sid, {
+      title,
+      titleGiven: true,
+      ...(sessionForked.createdAt ? { createdAt: sessionForked.createdAt } : {}),
+    }, 'user')
+    // 派生会话复制父会话的环境/工作区（后端复制 meta），月份是它自己的创建时刻：
+    // 当场挂到同一个工作区目录和当前月份下；没观察到归属就只挂月份，不猜目录。
+    mountSessionLocally(sid, {
+      environment: typeof sessionForked.env === 'string' ? sessionForked.env : '',
+      workspace: typeof sessionForked.workspace === 'string' ? sessionForked.workspace : '',
+      environmentKnown: typeof sessionForked.env === 'string',
+      workspaceKnown: typeof sessionForked.workspace === 'string',
+    })
     sessionForked.sessionId = null
     sessionForked.parentSessionId = null
     sessionForked.title = null
+    sessionForked.env = null
+    sessionForked.workspace = null
+    sessionForked.createdAt = null
 
-    // 会话目录视图下新会话未必在当前过滤结果里，刷新列表兜底。
-    if (directoryOpen && selectedCategory) {
-      void loadCategoryTree(true)
-    }
+    // 这里**不**为了归属再拉一次整棵树：派生会话复制父会话的环境/工作区，创建时刻就是
+    // 它自己的月份，这些输入这一页全都有（见 $lib/session-mount.js）。刷新反而会把刚在
+    // 本地挂好的那一行抹掉 —— categoryTree 被服务端快照替换后，localMounts 里记的路径
+    // 与实际节点不再对应，当前打开的目录/兜底叶子立刻看不见这条会话。
     // 选中新会话。加载失败（后端已建好目录但下载失败）时刷新列表，
     // 用户仍能从侧边栏点进去，不会丢会话。
     loadSessionIntoChat(sid).catch(() => {
@@ -2066,7 +2409,7 @@
 </script>
 
 <!-- 点击空白处关闭菜单 -->
-<svelte:window onclick={() => { closeMenu(); closeLabelMenu() }} onresize={handleViewportResize} />
+<svelte:window onclick={() => { closeMenu(); closeLabelMenu(); closeWorkspaceMenu() }} onresize={handleViewportResize} />
 
 <!-- 终端节点右键菜单：新建子终端 / 删除（级联）。fixed 渲染在 sidebar 外避免裁剪。 -->
 {#if terminalMenu}
@@ -2107,6 +2450,23 @@
     <!-- 菜单项就叫「重命名」（用户要求），对话框里才说明是「重命名标签」 -->
     <button class="terminal-node-menu-item" role="menuitem" onclick={openLabelRenameDialog}>
       <span class="menu-emoji">✏️</span>{t('rename')}
+    </button>
+  </div>
+{/if}
+
+<!-- 工作区目录节点右键菜单：与标签节点同一套聚合动作（图标/文案/样式共享） -->
+{#if workspaceMenu}
+  <div
+    class="terminal-node-menu"
+    role="menu"
+    style="left:{workspaceMenu.x}px; top:{workspaceMenu.y}px;"
+    onclick={(e) => e.stopPropagation()}
+  >
+    <button class="terminal-node-menu-item" role="menuitem" onclick={runWorkspaceSummarize}>
+      <span class="menu-emoji">🧩</span>{t('labelSummarize')}
+    </button>
+    <button class="terminal-node-menu-item" role="menuitem" onclick={runWorkspaceNewSession}>
+      <span class="menu-emoji">✨</span>{t('labelNewSession')}
     </button>
   </div>
 {/if}
@@ -2709,7 +3069,7 @@
       <div class="label-action-status" class:error={labelStatus?.error} role="status">
         {#if labelAction}
           <span class="category-tree-building-dot" aria-hidden="true"></span>
-          {labelAction.kind === 'summarize' ? t('labelSummarizing') : t('labelPreparingNewSession')}「{labelAction.label}」
+          {aggregateActionPrefix(labelAction)}「{labelAction.label}」
         {:else}
           {labelStatus.text}
         {/if}

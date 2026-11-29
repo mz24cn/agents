@@ -22,7 +22,51 @@
  */
 
 /** sid -> env id / sid -> workspace. Plain objects keep Svelte's tracking cheap. */
-export const sessionEnvRegistry = $state({ envs: {}, workspaces: {} })
+export const sessionEnvRegistry = $state({ envs: {}, workspaces: {}, metas: {} })
+
+/**
+ * 前端界面里的默认工作区（ChatPage 从 ``AGENTS_WORKSPACE`` 读到的那条路径）。
+ *
+ * 侧边栏本地挂载时要判断「界面默认目录」和「后端启动权威默认目录」是不是同一个：
+ * 软链接等情况下两者写法不同，若不归并，同一个默认目录会在前端多出一个节点。
+ * 权威值仍然取工作区根上的 ``default_workspace_key``，这里只是用来识别写法差异。
+ */
+export const frontendDefaultWorkspace = $state({ path: '' })
+
+export function rememberFrontendDefaultWorkspace(path) {
+  const next = String(path || '')
+  if (frontendDefaultWorkspace.path !== next) frontendDefaultWorkspace.path = next
+}
+
+/**
+ * 记住**观察过**的归属事实（环境 + 工作区）。
+ *
+ * 为什么 envs/workspaces 不够：那两个把空值当作"清除"，于是"本地会话（remote_env 为空）"
+ * 和"这一页根本没读过它的 meta"在 envs 里长得一样；"工作区就是环境默认目录（空）"和
+ * "不知道工作区"也一样。侧边栏要在本地算会话归属（工作区目录 + 创建月份挂载），
+ * 猜环境会把会话挂到另一个环境的同名路径节点上（跨环境隔离是硬约束），所以这里
+ * 单独记录"观察过"这件事：hasEnv / hasWorkspace 为真才允许按该维度挂载。
+ */
+export function rememberSessionMeta(sessionId, { env, workspace, hasEnv, hasWorkspace } = {}) {
+  if (!sessionId) return
+  const prev = sessionEnvRegistry.metas[sessionId] || {}
+  const next = { ...sessionEnvRegistry.metas }
+  next[sessionId] = {
+    env: env !== undefined ? String(env || '') : (prev.env || ''),
+    workspace: workspace !== undefined ? String(workspace || '') : (prev.workspace || ''),
+    hasEnv: hasEnv !== undefined ? Boolean(hasEnv) : (prev.hasEnv ?? env !== undefined),
+    hasWorkspace: hasWorkspace !== undefined ? Boolean(hasWorkspace) : (prev.hasWorkspace ?? workspace !== undefined),
+  }
+  sessionEnvRegistry.metas = next
+}
+
+/** 观察过的归属事实；没观察过 → null（调用方不猜）。 */
+export function sessionMetaFacts(sessionId) {
+  if (!sessionId) return null
+  const entry = sessionEnvRegistry.metas[sessionId]
+  return entry ? { env: entry.env || '', workspace: entry.workspace || '',
+                   hasEnv: entry.hasEnv === true, hasWorkspace: entry.hasWorkspace === true } : null
+}
 
 /** Remember (or clear, with ''/null) the environment a session runs in. */
 export function rememberSessionEnv(sessionId, envId) {
@@ -47,6 +91,11 @@ export function forgetSession(sessionId) {
   if (!sessionId) return
   rememberSessionEnv(sessionId, '')
   rememberSessionWorkspace(sessionId, '')
+  if (sessionEnvRegistry.metas[sessionId]) {
+    const next = { ...sessionEnvRegistry.metas }
+    delete next[sessionId]
+    sessionEnvRegistry.metas = next
+  }
 }
 
 /** Last-known environment of a session ('' = local / unknown). */

@@ -41,8 +41,8 @@
   import { t } from '../../lib/i18n.svelte.js'
   import { forkContextWarning } from '../../lib/session-fork.js'
   import { navigate } from '../../lib/router.svelte.js'
-  import { sessionRestore, sessionDownload, newSessionCreated, sessionDeleted, sessionForked, currentSession, newSessionRequest, terminalOpen, openSessionLogDir, awaitingUserAnswer, labelSessionRequest } from '../../lib/session-state.svelte.js'
-  import { buildFirstTurnSystemMessages, sourceLabelsForRequest } from '../../lib/label-session-request.js'
+  import { sessionRestore, sessionDownload, newSessionCreated, sessionDeleted, sessionForked, currentSession, newSessionRequest, terminalOpen, openSessionLogDir, awaitingUserAnswer, labelSessionRequest, workspaceSessionRequest } from '../../lib/session-state.svelte.js'
+  import { buildFirstTurnSystemMessages, sourceLabelsForRequest, workspaceOriginForRequest } from '../../lib/label-session-request.js'
   import DownloadProgress from './DownloadProgress.svelte'
   import { collapseSidebar } from '../../lib/sidebar-width.svelte.js'
   import Terminal from '../Terminal.svelte'
@@ -60,6 +60,9 @@
     sessionEnvRegistry,
     rememberSessionEnv,
     rememberSessionWorkspace,
+    rememberSessionMeta,
+    sessionMetaFacts,
+    rememberFrontendDefaultWorkspace,
     forgetSession,
     resolveTerminalEnvId,
     sessionWorkspace,
@@ -887,6 +890,10 @@
   //   * 保证代理系统提示词不会覆盖标签带来的上下文（合并进同一条 system）
   //   * 把来源标签持久化到新会话（index.json/tree.json），而不只是 UI 上显示
   let systemPromptOrigin = $state('')
+  // 工作区目录节点「发起新会话」带来的来源工作区复合键（规范化环境||规范化路径）。
+  // 与 systemPromptOrigin（标签来源）各走各的通道：它只写进 workspace_origin，
+  // 不参与 labels / source_labels；只在创建会话那一次请求带上。
+  let workspaceOriginKey = $state('')
 
   // 工作区文件管理器面板状态
   let workspacePanelOpen = $state(false)
@@ -1028,6 +1035,7 @@
     if (sessionId && terminals.has(sessionId)) destroyTerminal(sessionId, prevEnvId)
     selectedRemoteEnvId = envId
     rememberSessionEnv(sessionId, envId)
+    if (sessionId) rememberSessionMeta(sessionId, { env: envId, hasEnv: true })
 
     if (!envId) {
       await bindSessionToRemoteEnv(sessionId, '')
@@ -1089,6 +1097,10 @@
       
       if (envMap.AGENTS_WORKSPACE) {
         defaultWorkspacePath = envMap.AGENTS_WORKSPACE
+        // 界面看到的默认工作区交给侧边栏：本地挂载要判断「界面默认目录」与
+        // 「后端启动权威默认目录」是不是同一条（软链接下写法可能不同），
+        // 否则同一个默认目录会在前端多出一个节点。权威值仍取树上的 default_workspace_key。
+        rememberFrontendDefaultWorkspace(envMap.AGENTS_WORKSPACE)
         // 守卫：当前会话已绑定远程环境时，workspacePath 是子端工作区路径，
         // 不能被母端 AGENTS_WORKSPACE 覆盖——否则下一轮消息会把母端路径
         // 写进 meta.workspace（曾导致远程会话工作区落盘/显示丢失）。
@@ -1107,6 +1119,7 @@
 
   function handleWorkspaceChange(path) {
     workspacePath = path
+    if (sessionId) rememberSessionMeta(sessionId, { workspace: path || '', hasWorkspace: !!path })
     // 用户手选的工作区也要记进会话：否则 env 刷新（fetchWorkspacePath）会把它
     // 冲回默认工作区，下一轮消息的 meta.workspace 就不是用户选的那个了。
     if (sessionId) rememberSessionWorkspace(sessionId, path)
@@ -1205,6 +1218,8 @@
       text: systemPromptText,
       template: systemPromptTemplate,
       origin: systemPromptOrigin,
+      // 工作区目录节点发起的新会话：标记单独带上，后端据此强制环境+工作区
+      workspaceOrigin: workspaceOriginKey,
     })
   }
 
@@ -1423,6 +1438,11 @@
     // 只在创建会话那一次带上：会话已存在时标签已经在 index.json 里了。
     const sourceLabels = sourceLabelsForRequest({ sessionId, origin: systemPromptOrigin })
     if (sourceLabels) reqBody.source_labels = sourceLabels
+    // 工作区来源：只在创建会话那一次带上（会话已存在时环境/工作区已在 meta 里）。
+    // 后端把 environment/workspace 当**强制目标**：环境解析不到直接 400，不会静默
+    // 降到本地；它写在 workspace_origin 字段里，与 labels 互不相干。
+    const workspaceOrigin = workspaceOriginForRequest({ sessionId, originKey: workspaceOriginKey })
+    if (workspaceOrigin) reqBody.workspace_origin = workspaceOrigin
     // 远程执行：remote_env = 子环境 id（后端持久化到 meta.remote_env；
     // 会话工具全部来自子端，保持子端原始工具名）。终端运行在子端，
     // 本地终端注册表没有该状态——后端会问子端 /v1/terminals 自动追加
@@ -1471,9 +1491,21 @@
       if (wasNewSession && !newSessionCreated.sessionId && initData.session_id) {
         newSessionCreated.sessionId = initData.session_id
         newSessionCreated.firstUserMessage = pendingFirstUserMsg ?? null
+        // 标签发起的新会话自带来源标签：后端已把它写进 index.json 的 labels 并挂到标签根下，
+        // Sidebar 据此立刻把这一行补进当前选中的标签节点列表，不必刷新页面。
+        if (sourceLabels) newSessionCreated.labels = [...sourceLabels]
         if (initData.title) {
           newSessionCreated.title = initData.title
         }
+        // 归属事实跟着创建事件交给 Sidebar（工作区目录 + 创建月份即时挂载）：这一轮
+        // 请求用的就是这两个值，后端按同一组值建档，前端不必再问一次。
+        newSessionCreated.env = selectedRemoteEnvId || ''
+        newSessionCreated.workspace = workspacePath || ''
+        newSessionCreated.createdAt = initData.created_at || null
+        rememberSessionMeta(initData.session_id, {
+          env: selectedRemoteEnvId || '', workspace: workspacePath || '',
+          hasEnv: true, hasWorkspace: !!workspacePath,
+        })
       }
       const store = sessionStore[keyRef.key]
       if (!store) return
@@ -1525,7 +1557,8 @@
     // retained session stream in the meantime.
     if (sessionId) markSessionDirectlyConsumed(sessionId)
 
-    const frameBatcher = createStreamFrameBatcher((msg) => onStreamMsg(msg, aIdxRef, pendingFirstUserMsg, wasNewSession, keyRef))
+    const frameBatcher = createStreamFrameBatcher(
+      (msg) => onStreamMsg(msg, aIdxRef, pendingFirstUserMsg, wasNewSession, keyRef, sourceLabels))
     inferStream(
       reqBody,
       (msg, eventName) => {
@@ -1697,7 +1730,7 @@
     }
   }
 
-  function onStreamMsg(msg, aIdxRef, pendingFirstUserMsg, wasNewSession = false, keyRef) {
+  function onStreamMsg(msg, aIdxRef, pendingFirstUserMsg, wasNewSession = false, keyRef, sourceLabels = null) {
     streamUiDebug('apply_begin', {
       storeKey: keyRef.key,
       role: msg?.role,
@@ -1719,6 +1752,13 @@
       if (wasNewSession && !newSessionCreated.sessionId) {
         newSessionCreated.sessionId = msg.session_id
         newSessionCreated.firstUserMessage = pendingFirstUserMsg ?? null
+        if (sourceLabels) newSessionCreated.labels = [...sourceLabels]
+        newSessionCreated.env = selectedRemoteEnvId || ''
+        newSessionCreated.workspace = workspacePath || ''
+        rememberSessionMeta(msg.session_id, {
+          env: selectedRemoteEnvId || '', workspace: workspacePath || '',
+          hasEnv: true, hasWorkspace: !!workspacePath,
+        })
       }
       return
     }
@@ -2228,6 +2268,18 @@
       sessionForked.parentSessionId = sourceSessionId
       // 父会话没标题时后端返回空串，退回首条用户消息做占位标题
       sessionForked.title = result.title || result.first_user_message || null
+      // 派生会话复制父会话的 meta（环境/工作区同一份）：把这份事实交给 Sidebar，
+      // 让它即时挂到同一个工作区目录 + 新会话自己的创建月份下。
+      const parentFacts = sessionMetaFacts(sourceSessionId)
+      sessionForked.env = parentFacts && parentFacts.hasEnv ? parentFacts.env : null
+      sessionForked.workspace = parentFacts && parentFacts.hasWorkspace ? parentFacts.workspace : null
+      sessionForked.createdAt = result.created_at || null
+      if (parentFacts) {
+        rememberSessionMeta(forkedSessionId, {
+          env: parentFacts.env, workspace: parentFacts.workspace,
+          hasEnv: parentFacts.hasEnv, hasWorkspace: parentFacts.hasWorkspace,
+        })
+      }
       sessionForked.token++
       const guardWarning = forkContextWarning(result.context_guard, t)
       if (guardWarning) {
@@ -2494,6 +2546,14 @@
         // 恢复执行环境绑定（meta.remote_env = 子环境 id）
         const restoredRemoteEnvId = typeof meta.remote_env === 'string' ? meta.remote_env : ''
         rememberSessionEnv(sid, restoredRemoteEnvId)
+        // 「观察过」这件事单独记一笔：本地会话的 remote_env 是空串，在 envs 里跟
+        // 「没读过 meta」长得一样；即时挂载需要区分，猜环境会跨环境挂错节点。
+        rememberSessionMeta(sid, {
+          env: restoredRemoteEnvId,
+          workspace: typeof meta.workspace === 'string' ? meta.workspace : '',
+          hasEnv: true,
+          hasWorkspace: typeof meta.workspace === 'string',
+        })
         if (restoredRemoteEnvId) {
           selectedRemoteEnvId = restoredRemoteEnvId
           bindSessionToRemoteEnv(sid, restoredRemoteEnvId).then(env => {
@@ -2537,6 +2597,8 @@
         // 无 meta 的旧会话：本地执行
         selectedRemoteEnvId = ''
         rememberSessionEnv(sid, '')
+        // 环境已知（本地），但工作区要问 file journal —— 没读过就不挂目录层，只挂月份
+        rememberSessionMeta(sid, { env: '', workspace: '', hasEnv: true, hasWorkspace: false })
         bindSessionToRemoteEnv(sid, '')
         // 无 meta 的旧会话，工作区回退到默认值
         if (defaultWorkspacePath && defaultWorkspacePath !== workspacePath) {
@@ -2570,6 +2632,8 @@
     loadDraftFor(null)
     // 草稿会话不再属于上一个来源标签；标签"发起新会话"会在其后单独写入
     systemPromptOrigin = ''
+    // 工作区来源同理：不带 workspace_origin，新会话就按当前环境/工作区正常建档
+    workspaceOriginKey = ''
     // 新会话默认本地执行（决策：会话级绑定不跨会话继承）
     selectedRemoteEnvId = ''
     clearRemoteBinding()
@@ -2631,6 +2695,67 @@
     }
     if (config.remote_env_id && config.remote_env_id !== selectedRemoteEnvId) {
       void handleRemoteEnvChange(config.remote_env_id).then(applyWorkspace)
+    } else {
+      applyWorkspace()
+    }
+  })
+
+  // 监听 workspace 目录节点的「发起新会话」：与标签那条 effect 同一套流程 ——
+  // 干净草稿 + 聚合概要/记忆写为系统提示词 + model/agent/tool 复用聚合众数。
+  // 不同的地方只有两点：
+  //   * 来源标记走 workspace_origin（不写 systemPromptOrigin，不给会话加标签）；
+  //   * 环境 + 工作区是**节点指定的强制值**，聚合众数不得改写（后端同一口径）。
+  let lastWorkspaceSessionToken = 0
+  $effect(() => {
+    const token = workspaceSessionRequest.token
+    if (!token || token === lastWorkspaceSessionToken) return
+    lastWorkspaceSessionToken = token
+    const workspaceKey = String(workspaceSessionRequest.workspaceKey || '')
+    const name = workspaceSessionRequest.name || workspaceKey
+    const summary = workspaceSessionRequest.summary || ''
+    const memory = workspaceSessionRequest.memory || ''
+    const config = workspaceSessionRequest.config || {}
+    const envPart = workspaceKey.split('||')[0] || 'local'
+    startNewSession()
+    const parts = []
+    if (summary) parts.push(`【工作区「${name}」聚合概要】\n${summary}`)
+    if (memory) parts.push(`【工作区「${name}」聚合记忆】\n${memory}`)
+    systemPromptText = parts.join('\n\n')
+    systemPromptTemplate = null
+    // 不带标签来源标记：工作区上下文不参与 labels / source_labels
+    systemPromptOrigin = ''
+    if (config.model_id) {
+      selectedModelId = config.model_id
+      try { localStorage.setItem(STORAGE_MODEL_KEY, config.model_id) } catch { /* 存储异常不影响套用 */ }
+    }
+    if (Array.isArray(config.tool_ids)) {
+      selectedToolIds = [...config.tool_ids]
+      try { localStorage.setItem(STORAGE_TOOLS_KEY, JSON.stringify(selectedToolIds)) } catch { /* 同上 */ }
+    }
+    if (Array.isArray(config.agent_ids) && config.agent_ids.length) {
+      selectedAgentIds = [...config.agent_ids]
+      try { localStorage.setItem('chat_selected_agents', JSON.stringify(selectedAgentIds)) } catch { /* 同上 */ }
+    }
+    // 环境失效：Sidebar 已经在菜单那一步挡住了，这里只是兜底 —— 明确报错，
+    // 且不带 workspace_origin（带了也只会被后端 400）；绝不静默按本地跑。
+    const remoteEnvId = String(config.remote_env_id || '')
+    if (envPart !== 'local' && !remoteEnvId) {
+      workspaceOriginKey = ''
+      errorMsg = t('workspaceEnvInvalid', { env: envPart })
+      return
+    }
+    // 节点指定的环境 + 工作区是强制值：先切环境（切环境会把工作区重绑到子端默认值），
+    // 再把节点那条路径盖回去；草稿无 sessionId，workspacePath 随首条消息的
+    // reqBody.workspace 落盘，同时 workspace_origin 让后端按节点补齐环境/工作区。
+    workspaceOriginKey = workspaceKey
+    const applyWorkspace = () => {
+      const forced = String(config.workspace || '')
+      if (forced) handleWorkspaceChange(forced)
+    }
+    if (remoteEnvId && remoteEnvId !== selectedRemoteEnvId) {
+      void handleRemoteEnvChange(remoteEnvId).then(applyWorkspace)
+    } else if (!remoteEnvId && selectedRemoteEnvId) {
+      void handleRemoteEnvChange('').then(applyWorkspace)
     } else {
       applyWorkspace()
     }
