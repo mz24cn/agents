@@ -300,6 +300,8 @@ def summarize_label(label: str, session_manager, llm=None) -> dict:
             "degraded": degraded,
             "summary_model": budget["model_id"],
             "model_window": budget["model_window"],
+            "configured_window": budget["configured_window"],
+            "observed_window": budget["observed_window"],
             "calibration": budget["calibration"],
             "budget_source": budget["source"],
             "raw_budget_tokens": budget["raw_budget_tokens"],

@@ -102,7 +102,7 @@ LLM 不可用时回退高频词命名，并用中文 n-gram 重叠拼接相邻�
 的语料**不写死字符数**，而是照会话上下文压缩那套尺子算（`context_manager` 的公开别名
 `compression_prompt_budget` / `truncate_to_token_budget`）：
 
-- **预算**：SUMMARY 模型（注册表 label=`summary`）的 `max_context` 减去压缩同款的单次成功
+- **预算**：SUMMARY 模型（注册表 label=`summary`）的窗口取 `max_context` 与端点实测窗口（`get_context_window_observation`：被端点以窗口不足拒过一次就按它记，只会更严不会更宽）里更小的那个，再减去压缩同款的单次成功
   输出预留 16 384，再除以该模型**实测**的"估算→实际"系数（`_prompt_token_factors`，压缩在
   196 608 token 会话上实测估算 179 454）；窗口未知回退默认 32 000 token，窗口再小也保底
   1 024。先估算 prompt 骨架，语料预算 = 预算 − 骨架。

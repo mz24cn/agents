@@ -12,9 +12,13 @@
     成功"的输出预留，再除以该模型**实测**的「估算→实际」系数（压缩那边实测过：
     196 608 token 的会话被估成 179 454，不除就会被端点以 ``exceeds the context
     window`` 拒绝，聚合同样会被拒）；
+  * 窗口取「注册表配置」与「端点实测」里**更小的那个**：注册表写 196 608，端点却
+    在 131 072 拒过我们一次，之后按 131 072 算 —— 与发送前守卫共用
+    :func:`runtime.common.get_context_window_observation` 这一个事实来源，它只会把
+    上限收紧，不会把窗口放大（观测比配置大时忽略）；
   * 字符→token 换算用 :func:`runtime.common.estimate_llm_tokens`（CJK 每字约 1
     token），与压缩、发送前守卫同一个估算器，不是 ``len(text)//4``；
-  * 窗口未知（``max_context<=0``、模型没注册、没配推理函数）时退回
+  * 窗口未知（``max_context<=0``、模型没注册、没配推理函数，且没有端点观测）时退回
     ``DEFAULT_MATERIAL_TOKENS``；并且无论哪种情况都不低于 ``MIN_MATERIAL_TOKENS`` ——
     窗口 4 K 的本地小模型减掉输出预留会是 0，那种情况下聚合仍要能出活。
 
@@ -43,7 +47,11 @@ import json
 import logging
 import os
 
-from runtime.common import estimate_llm_tokens, get_prompt_token_calibration
+from runtime.common import (
+    estimate_llm_tokens,
+    get_context_window_observation,
+    get_prompt_token_calibration,
+)
 from runtime.context_manager import (
     compression_prompt_budget,
     truncate_to_token_budget,
@@ -69,24 +77,64 @@ HEAD_TAIL_LIMIT: int = 1500
 # 预算：能发给 summary 模型多少
 # ---------------------------------------------------------------------------
 
-def resolve_summary_model(session_manager) -> tuple[str, int]:
-    """``(model_id, window)`` —— 与 :func:`category_tree_builder.make_summary_llm`
-    同一解析口径（``SUMMARY_MODEL_ID`` label → 模型注册表），否则"按谁的窗口算"和
-    "实际发给谁"就会分叉。窗口未知返回 ``0``。
+def effective_summary_window(model_id: str, configured: int) -> int:
+    """按「注册表配置」与「端点实测」里更小的那个窗口算；``0`` = 仍然未知。
+
+    ``ModelConfig.max_context`` 是运维认为端点允许的窗口。一旦端点用
+    ``... leaves no room to answer in the context (131072)`` 拒过我们一次，那个更
+    小的数字才是真的：托管模型会被降级，本地服务的 ``num_ctx`` 常小于注册表声称
+    的窗口，字段也经常干脆留空。与发送前守卫
+    (:meth:`runtime.runtime.Runtime._effective_context_window_tokens`) 同一个口径、
+    同一个事实来源 (:func:`runtime.common.get_context_window_observation`)：观测只会
+    把上限收紧，永不放大 —— 观测比配置大时忽略，配置缺失时观测顶上。
+    """
+    observed = get_context_window_observation(model_id)
+    configured = int(configured or 0)
+    if observed <= 0:
+        return configured
+    if configured <= 0:
+        return observed
+    return min(configured, observed)
+
+
+def summary_window_detail(session_manager) -> dict:
+    """``{model_id, configured_window, observed_window, window}`` —— 三个数分开记，
+    聚合文档里才说得出"为什么这次只装了这么多语料"。
     """
     model_id = os.environ.get("SUMMARY_MODEL_ID", "summary") or "summary"
+    configured = 0
     registry = getattr(session_manager, "model_registry", None)
     if registry is None:
-        return (model_id, 0)
+        return {"model_id": model_id, "configured_window": 0,
+                "observed_window": get_context_window_observation(model_id),
+                "window": 0}
     try:
         config = registry.get(model_id)
     except Exception as exc:  # noqa: BLE001 - 注册表实现各异，不能因它炸聚合
-        logger.warning("resolve_summary_model: 注册表查询失败 (%s): %s", model_id, exc)
-        return (model_id, 0)
-    if config is None:
-        return (model_id, 0)
-    return (str(getattr(config, "model_id", model_id) or model_id),
-            int(getattr(config, "max_context", 0) or 0))
+        logger.warning("summary_window_detail: 注册表查询失败 (%s): %s", model_id, exc)
+        return {"model_id": model_id, "configured_window": 0,
+                "observed_window": get_context_window_observation(model_id),
+                "window": 0}
+    if config is not None:
+        model_id = str(getattr(config, "model_id", model_id) or model_id)
+        configured = int(getattr(config, "max_context", 0) or 0)
+    observed = get_context_window_observation(model_id)
+    return {
+        "model_id": model_id,
+        "configured_window": configured,
+        "observed_window": observed,
+        "window": effective_summary_window(model_id, configured),
+    }
+
+
+def resolve_summary_model(session_manager) -> tuple[str, int]:
+    """``(model_id, window)`` —— 与 :func:`category_tree_builder.make_summary_llm`
+    同一解析口径（``SUMMARY_MODEL_ID`` label → 模型注册表），否则"按谁的窗口算"和
+    "实际发给谁"就会分叉。窗口是 :func:`effective_summary_window` 的结果，未知返回
+    ``0``。
+    """
+    detail = summary_window_detail(session_manager)
+    return (detail["model_id"], detail["window"])
 
 
 def material_budget(session_manager, overhead_tokens: int = 0) -> dict:
@@ -95,7 +143,8 @@ def material_budget(session_manager, overhead_tokens: int = 0) -> dict:
     ``overhead_tokens`` 由调用方按自己的 prompt 骨架（指令 + 身份 + 省略标记余量）
     先估出来：预算是给**语料**的，指令文本也要在同一窗口里活下来。
     """
-    model_id, window = resolve_summary_model(session_manager)
+    detail = summary_window_detail(session_manager)
+    model_id, window = detail["model_id"], detail["window"]
     raw = compression_prompt_budget(window, model_id)
     source = "summary_model_window"
     if raw is None:
@@ -104,6 +153,8 @@ def material_budget(session_manager, overhead_tokens: int = 0) -> dict:
     return {
         "model_id": model_id,
         "model_window": window,
+        "configured_window": detail["configured_window"],
+        "observed_window": detail["observed_window"],
         "calibration": get_prompt_token_calibration(model_id),
         "raw_budget_tokens": int(raw),
         "overhead_tokens": overhead,

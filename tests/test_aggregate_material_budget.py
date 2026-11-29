@@ -4,7 +4,8 @@
 拼出 1 605 911 字符只装进最前二十几个会话，文档里却写着 446 个成员。测试因此盯三件事：
 
   * **预算口径**必须与上下文压缩同源：SUMMARY 模型 ``max_context`` 减去输出预留，
-    再除以该模型**实测**的估算→实际系数；窗口未知退回默认值；窗口再小也有下限；
+    再除以该模型**实测**的估算→实际系数；窗口取「注册表配置」与「端点实测」里更小的
+    那个；窗口未知退回默认值；窗口再小也有下限；
   * **选料顺序**：按最终会话时间（``last_inference_at``）倒序，已生成 summary.md /
     memory.md 的会话优先，预算没用完才补 conversation 首尾摘录；被省略的成员进
     ``omitted_session_ids``，语料开头留标记 —— 摘要不能再替没装进去的会话背书；
@@ -74,6 +75,14 @@ def _write_index(chats, entries) -> None:
 # 预算：与压缩同一个算式
 # ---------------------------------------------------------------------------
 
+@pytest.fixture(autouse=True)
+def _isolated_endpoint_observations(monkeypatch):
+    """端点窗口观测是进程级全局；换成空表，别的用例记下的窗口不会串进这里的断言。"""
+    from runtime import common as runtime_common
+
+    monkeypatch.setattr(runtime_common, "_context_window_observations", {})
+
+
 def test_budget_follows_summary_model_window(tmp_path):
     mgr = _mgr(tmp_path, _Cfg("sum-mod", 196_608))
     b = am.material_budget(mgr, overhead_tokens=300)
@@ -112,6 +121,36 @@ def test_tiny_window_still_gets_a_floor(tmp_path):
     b = am.material_budget(_mgr(tmp_path, _Cfg("sum-mod", 4096)), overhead_tokens=9999)
     assert b["raw_budget_tokens"] == 0
     assert b["budget_tokens"] == am.MIN_MATERIAL_TOKENS
+
+
+def test_endpoint_observed_window_shrinks_the_budget(tmp_path):
+    """注册表写 196 608，端点却在 131 072 拒过一次 —— 语料按 131 072 装。
+
+    发送前守卫早就按实测窗口收着了，聚合此前只看注册表：于是它按一个端点根本不认的
+    窗口去装语料，装完照样被拒。
+    """
+    from runtime import common as runtime_common
+    from runtime.context_manager import _COMPRESSION_OUTPUT_RESERVE
+
+    runtime_common.record_context_window_observation("sum-mod", 131_072)
+    b = am.material_budget(_mgr(tmp_path, _Cfg("sum-mod", 196_608)))
+    assert b["configured_window"] == 196_608 and b["observed_window"] == 131_072
+    assert b["model_window"] == 131_072
+    assert b["raw_budget_tokens"] == 131_072 - _COMPRESSION_OUTPUT_RESERVE
+
+
+def test_observation_only_ever_makes_the_window_tighter(tmp_path):
+    """观测比配置大 → 忽略；注册表留空 → 观测顶上，不该退回拍脑袋的默认值。"""
+    from runtime import common as runtime_common
+
+    runtime_common.record_context_window_observation("sum-mod", 131_072)
+    wider = am.material_budget(_mgr(tmp_path, _Cfg("sum-mod", 1_000_000)))
+    assert wider["model_window"] == 131_072        # 注册表吹大的窗口不作数
+    assert wider["source"] == "summary_model_window"
+
+    blank = am.material_budget(_mgr(tmp_path, _Cfg("sum-mod", 0)))
+    assert blank["configured_window"] == 0 and blank["model_window"] == 131_072
+    assert blank["source"] == "summary_model_window"
 
 
 # ---------------------------------------------------------------------------
@@ -259,6 +298,8 @@ def test_label_and_workspace_share_budget_and_coverage(shared_corpus):
     for agg in (ws_agg, lb_agg):
         assert agg["summary_model"] == "sum-mod" and agg["model_window"] == 18_000
         assert agg["budget_source"] == "summary_model_window"
+        # 三个窗口分开记：注册表说的、端点实测的、最终按哪个算的
+        assert agg["configured_window"] == 18_000 and agg["observed_window"] == 0
         assert agg["covered_count"] + agg["omitted_count"] == len(CORPUS)
         assert agg["covered_session_ids"][:1] == ["s_doc_new"]   # 时间倒序、文档优先
     # 同一算式：raw 预算（窗口-输出预留，再除以实测系数）必须一模一样，
