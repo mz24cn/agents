@@ -293,6 +293,26 @@ def _wait_model_retry(attempt: int, cancel_event: Optional[object] = None) -> bo
 
 
 # ---------------------------------------------------------------------------
+# Saying what a failure cost
+# ---------------------------------------------------------------------------
+
+def _model_attempts_note(attempts: int) -> str:
+    """Parenthetical naming how many sends a model-side failure cost.
+
+    Appended to every error that ends a round, because the same sentence
+    otherwise means two different things.  "timed out after 180s" reached after
+    three backoff replays says the upstream is persistently stuck; the same words
+    on the very first send says retries are switched off
+    (MODEL_API_MAX_RETRIES=0) or a wall-clock bound stopped us from replaying.
+    One phrasing for both, so neither the reader nor a log grep has to guess.
+    """
+    count = max(1, int(attempts or 1))
+    if count == 1:
+        return " (1 attempt, not retried)"
+    return f" ({count} attempts, {count - 1} retried after backoff)"
+
+
+# ---------------------------------------------------------------------------
 # Degenerate model rounds: no tool call, no answer — protocol markup only
 # ---------------------------------------------------------------------------
 #
@@ -1434,7 +1454,7 @@ class Runtime:
         # answer (leaked chat-template markup).  Uses the MODEL_API_MAX_RETRIES
         # budget but is counted per rollout, since every round below starts with
         # a fresh transport-retry ``attempt`` counter.
-        degenerate_retry_count = 0
+        round_reroll_count = 0
         #: Pending client-side tool calls handed back to the caller; set when the
         #: model called a ``client_side`` tool (see the loop's exit conditions).
         client_tool_handoff: Optional[list] = None
@@ -1509,8 +1529,21 @@ class Runtime:
                             window=int(getattr(model_config, "max_context", 0) or 0),
                             origin="infer",
                         )
-                    failure = f"HTTP {exc.code}: {exc.reason}. {error_body}".strip()
-                    if attempt == 0 and is_fatal_model_error(error_body, exc.code):
+                    failure = f"HTTP {exc.code}: {exc.reason}"
+                    # Same policy as the streaming path: a model-side failure says
+                    # how many sends it cost, and that count sits next to the status
+                    # rather than after the provider's whole error body.  The
+                    # "not retried" sentence below replaces the count instead of
+                    # restating it.
+                    fatal_reason = (
+                        attempt == 0 and is_fatal_model_error(error_body, exc.code)
+                    )
+                    if not fatal_reason:
+                        failure += _model_attempts_note(attempt + 1)
+                    if error_body:
+                        failure += f". {error_body}"
+                    failure = failure.strip()
+                    if fatal_reason:
                         # Same sentence the streaming path gives: the absence of
                         # retries is stated, not left to be inferred.
                         failure += (
@@ -1538,7 +1571,10 @@ class Runtime:
                         return InferenceResult(
                             success=False,
                             messages=messages,
-                            error=f"Model API request timed out after {api_timeout}s",
+                            error=(
+                                f"Model API request timed out after {api_timeout}s"
+                                + _model_attempts_note(attempt + 1)
+                            ),
                             error_code="TIMEOUT",
                         )
                     return InferenceResult(
@@ -1559,7 +1595,10 @@ class Runtime:
                     return InferenceResult(
                         success=False,
                         messages=messages,
-                        error=f"Request failed: {exc}",
+                        error=(
+                            f"Request failed: {exc}"
+                            + _model_attempts_note(attempt + 1)
+                        ),
                         error_code="REQUEST_ERROR",
                     )
             net_ms = (time.monotonic() - round_start) * 1000
@@ -1575,11 +1614,29 @@ class Runtime:
                     error_code="PARSE_ERROR",
                 )
 
+            # A 200 that carried no message at all is a model-side failure, not a
+            # successful empty round.  infer_stream already replays that with
+            # backoff; this entry point had simply given up on the first one, so
+            # it now follows the same default: replay unless the failure named a
+            # reason a resend cannot change.  Safe to replay because this is still
+            # before the tool loop -- nothing the aborted call produced executed.
             if not response_messages:
+                if round_reroll_count < max_retries:
+                    round_reroll_count += 1
+                    _logger.warning(
+                        "infer returned no messages at all; retrying | url=%s "
+                        "attempt=%d/%d",
+                        url, round_reroll_count, max_retries,
+                    )
+                    _wait_model_retry(round_reroll_count)
+                    continue
                 return InferenceResult(
                     success=False,
                     messages=messages,
-                    error="Empty response from model",
+                    error=(
+                        "Empty response from model"
+                        + _model_attempts_note(round_reroll_count + 1)
+                    ),
                     error_code="EMPTY_RESPONSE",
                 )
 
@@ -1592,21 +1649,21 @@ class Runtime:
             # budget, before the tool loop, so nothing already executed runs
             # again).
             if _is_degenerate_response(response_messages):
-                if degenerate_retry_count < max_retries:
-                    degenerate_retry_count += 1
+                if round_reroll_count < max_retries:
+                    round_reroll_count += 1
                     _logger.warning(
                         "infer round produced no tool call and no text beyond "
                         "XML markup; retrying | url=%s attempt=%d/%d",
-                        url, degenerate_retry_count, max_retries,
+                        url, round_reroll_count, max_retries,
                     )
-                    _wait_model_retry(degenerate_retry_count)
+                    _wait_model_retry(round_reroll_count)
                     continue
                 _logger.error(
                     "infer round still carried no answer after retries | "
                     "url=%s attempts=%d",
-                    url, degenerate_retry_count + 1,
+                    url, round_reroll_count + 1,
                 )
-            degenerate_retry_count = 0
+            round_reroll_count = 0
 
             total_prompt += round_token_stat.prompt_tokens
             total_completion += round_token_stat.completion_tokens
@@ -3832,16 +3889,24 @@ class Runtime:
                         url, exc.code, exc.reason, error_body[:2000],
                     )
                     detail = f"HTTP {exc.code}: {exc.reason}"
+                    # Every model-side failure says what it cost, and here the
+                    # count goes before the body so it is not buried at the end of
+                    # several hundred characters of provider text.  It is mutually
+                    # exclusive with the "not retried" sentence below rather than
+                    # saying the same thing twice.
+                    fatal_reason = (
+                        round_retry_count == 0
+                        and is_fatal_model_error(error_body or detail, exc.code)
+                    )
+                    if not fatal_reason:
+                        detail += _model_attempts_note(round_retry_count + 1)
                     if error_body:
                         detail += f" | body: {error_body[:500]}"
                     # Says why nothing was replayed.  The default is to replay a
                     # model-side failure; a round that stopped at its first send
                     # did so because the endpoint named a reason a resend cannot
                     # change, and the caller should not have to infer that.
-                    if (
-                        round_retry_count == 0
-                        and is_fatal_model_error(error_body or detail, exc.code)
-                    ):
+                    if fatal_reason:
                         detail += (
                             "\nThe endpoint named a reason that replaying the "
                             "request cannot change, so this was not retried."
@@ -3923,12 +3988,29 @@ class Runtime:
                     yield Message(role="assistant", timestamp=_now_iso(), content=f"Error: {detail}")
                 elif _is_timeout_error(exc):
                     _logger.error("infer_stream timeout | url=%s timeout=%ss", url, effective_timeout)
-                    yield Message(role="assistant", timestamp=_now_iso(),
-                                  content=f"Error: model API request timed out after {effective_timeout}s")
+                    yield Message(
+                        role="assistant",
+                        timestamp=_now_iso(),
+                        # The count is the useful half of this sentence: "timed
+                        # out" alone cannot say whether the request was replayed
+                        # three times or never re-sent at all.
+                        content=(
+                            f"Error: model API request timed out after "
+                            f"{effective_timeout}s"
+                            + _model_attempts_note(round_retry_count + 1)
+                        ),
+                    )
                 else:
                     reason = getattr(exc, "reason", exc)
                     _logger.error("infer_stream connection error | url=%s err=%s", url, reason)
-                    yield Message(role="assistant", timestamp=_now_iso(), content=f"Error: {exc}")
+                    yield Message(
+                        role="assistant",
+                        timestamp=_now_iso(),
+                        content=(
+                            f"Error: {exc}"
+                            + _model_attempts_note(round_retry_count + 1)
+                        ),
+                    )
                 return
 
             # Stream this round and collect the full assistant message
@@ -4102,6 +4184,7 @@ class Runtime:
                                 content=(
                                     f"Error: model inference timed out after "
                                     f"{elapsed_round:.1f}s (limit: {infer_timeout:.1f}s)"
+                                    + _model_attempts_note(round_retry_count + 1)
                                 ),
                             )
                             return
@@ -4256,6 +4339,7 @@ class Runtime:
                         content=(
                             f"Error: model inference timed out after "
                             f"{elapsed_round:.1f}s (limit: {infer_timeout:.1f}s)"
+                            + _model_attempts_note(round_retry_count + 1)
                         ),
                     )
                     return
@@ -4288,8 +4372,15 @@ class Runtime:
                         "%d retry(ies) | url=%s err=%s",
                         round_retry_count, url, exc,
                     )
-                    yield Message(role="assistant", timestamp=_now_iso(),
-                                  content=f"Error: model API request timed out after {effective_timeout}s")
+                    yield Message(
+                        role="assistant",
+                        timestamp=_now_iso(),
+                        content=(
+                            f"Error: model API request timed out after "
+                            f"{effective_timeout}s"
+                            + _model_attempts_note(round_retry_count + 1)
+                        ),
+                    )
                 else:
                     _logger.error(
                         "infer_stream stream failed after %d retry(ies) | url=%s "
@@ -4298,7 +4389,8 @@ class Runtime:
                         _timeout_diagnostics(guard_now),
                     )
                     yield Message(role="assistant", timestamp=_now_iso(),
-                                  content=f"Error: stream parse: {exc}")
+                                  content=f"Error: stream parse: {exc}"
+                                  + _model_attempts_note(round_retry_count + 1))
                 return
             finally:
                 stream_end_time = time.monotonic()
@@ -4341,6 +4433,10 @@ class Runtime:
                         f"thinking={len(full_thinking)}, content={len(full_content)}). "
                         f"The output was discarded and the conversation kept. "
                         f"Answer again concisely."
+                        # Counted on this round's own budget (_MAX_OUTPUT_CAP_
+                        # RETRIES, not MODEL_API_MAX_RETRIES) -- still sends that
+                        # were actually made before giving up on the round.
+                        + _model_attempts_note(output_cap_retry_count + 1)
                     ),
                 )
                 return
@@ -4370,12 +4466,12 @@ class Runtime:
                 yield Message(
                     role="assistant",
                     timestamp=_now_iso(),
-                    # Says how many sends were made: an empty stream is a
-                    # model-side failure, so it was already replayed with backoff
-                    # (MODEL_API_MAX_RETRIES) and this is the last attempt's result.
+                    # Says what it cost: an empty stream is a model-side failure,
+                    # so it was replayed with backoff (MODEL_API_MAX_RETRIES) and
+                    # this is the result of the last of those sends.
                     content=(
-                        f"Error: model API returned an empty response after "
-                        f"{round_retry_count + 1} attempt(s)."
+                        "Error: model API returned an empty response"
+                        + _model_attempts_note(round_retry_count + 1) + "."
                     ),
                 )
                 return

@@ -160,7 +160,7 @@ def test_infer_stream_openai_empty_stream_is_error() -> None:
     # The count is part of the message: with retries switched off this is the
     # single send, and the operator can see no backoff was attempted.
     assert messages[0].content == (
-        "Error: model API returned an empty response after 1 attempt(s)."
+        "Error: model API returned an empty response (1 attempt, not retried)."
     )
 
 
@@ -371,6 +371,9 @@ def test_infer_stream_model_infer_timeout_aborts_round(caplog) -> None:
     assert messages[0].role == "assistant"
     assert "model inference timed out" in messages[0].content
     assert "limit: 10.0s" in messages[0].content
+    # The round died on its wall-clock bound, so it was never replayed -- and the
+    # message says that instead of leaving it to be inferred.
+    assert "(1 attempt, not retried)" in messages[0].content
     timeout_logs = [
         record.message for record in caplog.records
         if "infer_stream inference timeout" in record.message

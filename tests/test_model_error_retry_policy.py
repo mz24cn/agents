@@ -21,7 +21,8 @@ Covers:
   - a rejected credential or an unknown model costs one send, not three
   - a rate limit backs off; an empty credit balance does not
   - an oversized rejection skips the backoff queue and goes to the remedies
-  - the empty-response error says how many sends were made
+  - every failure that ends a round says how many sends it cost, and a failure
+    that named a fail-fast reason does not say it twice
   - the non-streaming entry point follows the same rule
 """
 
@@ -29,6 +30,7 @@ from __future__ import annotations
 
 import io
 import json
+import socket
 import urllib.error
 from typing import Any, Callable, Optional
 
@@ -38,7 +40,7 @@ from unittest.mock import patch
 from runtime.common import is_fatal_model_error
 from runtime.models import InferenceRequest, Message, ModelConfig, ToolConfig
 from runtime.registry import ModelRegistry, ToolRegistry
-from runtime.runtime import Runtime, _is_retryable_model_error
+from runtime.runtime import Runtime, _is_retryable_model_error, _model_attempts_note
 from tests.test_in_loop_context_compression import _content_sse, _stream_response
 
 URL = "http://localhost:9999/v1/chat/completions"
@@ -175,13 +177,22 @@ def _run(
     *,
     retries: str = "2",
     overflow_hook: Callable | None = None,
+    env: Optional[dict[str, str]] = None,
 ) -> list[Message]:
     runtime = Runtime(model_registry=_registry(), tool_registry=ToolRegistry())
     request = InferenceRequest(
         model_id="retry-policy-model", text="hi", stream=True, max_tool_rounds=3,
     )
-    env = {"MODEL_API_MAX_RETRIES": retries, "MODEL_API_RETRY_DELAY": "0"}
-    with patch.dict("os.environ", env), patch("urllib.request.urlopen", side_effect=endpoint):
+    # MODEL_INFER_TIMEOUT is pinned off unless a test asks for it: the per-round
+    # wall-clock bound would otherwise decide whether a timeout is replayed, and
+    # these tests are about what the *provider* said.
+    overrides = {
+        "MODEL_API_MAX_RETRIES": retries,
+        "MODEL_API_RETRY_DELAY": "0",
+        "MODEL_INFER_TIMEOUT": "0",
+        **(env or {}),
+    }
+    with patch.dict("os.environ", overrides), patch("urllib.request.urlopen", side_effect=endpoint):
         return list(runtime.infer_stream(request, on_context_overflow=overflow_hook))
 
 
@@ -246,7 +257,10 @@ def test_an_empty_stream_says_how_often_it_was_retried() -> None:
     messages = _run(endpoint)
     assert len(endpoint.bodies) == 3, "an empty round is replayed like any other failure"
     errors = [m.content for m in messages if (m.content or "").startswith("Error")]
-    assert errors == ["Error: model API returned an empty response after 3 attempt(s)."]
+    assert errors == [
+        "Error: model API returned an empty response "
+        "(3 attempts, 2 retried after backoff)."
+    ]
 
 
 def test_an_oversized_rejection_skips_the_backoff_queue() -> None:
@@ -287,10 +301,16 @@ def test_an_oversized_rejection_skips_the_backoff_queue() -> None:
 # ---------------------------------------------------------------------------
 
 
-def _run_infer(endpoint: _Endpoint, retries: str = "2") -> Any:
+def _run_infer(
+    endpoint: _Endpoint, retries: str = "2", env: Optional[dict[str, str]] = None
+) -> Any:
     runtime = Runtime(model_registry=_registry(), tool_registry=ToolRegistry())
-    env = {"MODEL_API_MAX_RETRIES": retries, "MODEL_API_RETRY_DELAY": "0"}
-    with patch.dict("os.environ", env), patch("urllib.request.urlopen", side_effect=endpoint):
+    overrides = {
+        "MODEL_API_MAX_RETRIES": retries,
+        "MODEL_API_RETRY_DELAY": "0",
+        **(env or {}),
+    }
+    with patch.dict("os.environ", overrides), patch("urllib.request.urlopen", side_effect=endpoint):
         return runtime.infer(
             InferenceRequest(model_id="retry-policy-model", text="hi", stream=False)
         )
@@ -309,3 +329,112 @@ def test_infer_does_not_replay_an_unknown_model() -> None:
     assert len(endpoint.bodies) == 1
     assert result.success is False and result.error_code == "404"
     assert "not retried" in (result.error or "")
+
+
+# ---------------------------------------------------------------------------
+# Every failure that ends a round says what it cost
+# ---------------------------------------------------------------------------
+
+
+def _stalled() -> socket.timeout:
+    return socket.timeout("The read operation timed out")
+
+
+def _errors(messages: list[Message]) -> list[str]:
+    return [m.content for m in messages if (m.content or "").startswith("Error")]
+
+
+def test_the_note_reads_differently_for_one_send_and_three() -> None:
+    """"timed out" on its own cannot say whether any backoff was attempted."""
+    assert _model_attempts_note(1) == " (1 attempt, not retried)"
+    assert _model_attempts_note(3) == " (3 attempts, 2 retried after backoff)"
+
+
+def test_a_timeout_names_the_replays_it_already_paid_for() -> None:
+    endpoint = _Endpoint(always_fail=lambda n: _stalled())
+    messages = _run(endpoint, env={"MODEL_API_TIMEOUT": "12"})
+    assert len(endpoint.bodies) == 3, "a stalled read is replayed like any other failure"
+    assert _errors(messages) == [
+        "Error: model API request timed out after 12s "
+        "(3 attempts, 2 retried after backoff)"
+    ]
+
+
+def test_a_timeout_with_retries_switched_off_says_so() -> None:
+    endpoint = _Endpoint(always_fail=lambda n: _stalled())
+    messages = _run(endpoint, retries="0", env={"MODEL_API_TIMEOUT": "12"})
+    assert len(endpoint.bodies) == 1
+    assert _errors(messages) == [
+        "Error: model API request timed out after 12s (1 attempt, not retried)"
+    ]
+
+
+def test_a_dead_socket_names_its_replays_too() -> None:
+    endpoint = _Endpoint(
+        always_fail=lambda n: ConnectionResetError(104, "Connection reset by peer")
+    )
+    messages = _run(endpoint)
+    assert len(endpoint.bodies) == 3
+    errors = _errors(messages)
+    assert len(errors) == 1
+    assert errors[0].endswith("(3 attempts, 2 retried after backoff)"), errors[0]
+
+
+def test_the_count_and_the_fatal_reason_are_not_said_twice() -> None:
+    """The fail-fast sentence already carries the count, so the note stays out."""
+    endpoint = _Endpoint(
+        always_fail=lambda n: _http_error(403, "Forbidden", "permission denied")
+    )
+    messages = _run(endpoint)
+    assert len(endpoint.bodies) == 1
+    errors = _errors(messages)
+    assert "not retried" in errors[0]
+    assert "attempt" not in errors[0], "one sentence says it, not two"
+
+
+def test_infer_puts_the_count_next_to_the_status_not_after_the_body() -> None:
+    endpoint = _Endpoint(always_fail=lambda n: _http_error(400, "Bad Request", "gateway hiccup"))
+    result = _run_infer(endpoint)
+    assert (result.error or "").startswith(
+        "HTTP 400: Bad Request (3 attempts, 2 retried after backoff)"
+    ), "the count is not buried after the provider's whole error body"
+
+
+def test_infer_names_the_sends_behind_a_timeout() -> None:
+    endpoint = _Endpoint(always_fail=lambda n: _stalled())
+    result = _run_infer(endpoint, env={"MODEL_API_TIMEOUT": "12"})
+    assert len(endpoint.bodies) == 3
+    assert result.error_code == "TIMEOUT"
+    assert result.error == (
+        "Model API request timed out after 12s "
+        "(3 attempts, 2 retried after backoff)"
+    )
+
+
+def test_infer_replays_an_empty_200_the_way_infer_stream_does() -> None:
+    """A 200 that carried no message is a model-side failure, so it is replayed.
+
+    infer_stream has replayed those for a while; this entry point returned the
+    empty round as final after a single send.
+    """
+    empty = lambda: io.BytesIO(b'{"choices": []}')  # a fresh body per send
+    endpoint = _Endpoint(answers=[empty(), empty(), empty()])
+    result = _run_infer(endpoint)
+    assert len(endpoint.bodies) == 3, "the empty round was replayed, not reported"
+    assert result.error_code == "EMPTY_RESPONSE"
+    assert result.error == (
+        "Empty response from model (3 attempts, 2 retried after backoff)"
+    )
+
+
+def test_infer_names_the_sends_behind_an_unexpected_payload() -> None:
+    """The catch-all branch is a model-side failure like any other, and says so."""
+    endpoint = _Endpoint(
+        always_fail=lambda n: ValueError("provider response missing 'choices'")
+    )
+    result = _run_infer(endpoint)
+    assert len(endpoint.bodies) == 3
+    assert result.error == (
+        "Request failed: provider response missing 'choices' "
+        "(3 attempts, 2 retried after backoff)"
+    )
