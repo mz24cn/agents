@@ -523,9 +523,15 @@ class SessionManager:
         stats["label_node_count"] = stat_of("labels", "label_count")
 
     def _session_fact_fields(self, session_id: str) -> tuple:
-        """读取会话事实字段：(归一化 workspace, 执行环境 key, 月份 YYYYMM)。"""
+        """读取会话事实字段：(归一化 workspace, 执行环境 key, 月份 YYYYMM)。
+
+        workspace 解析与离线构建共用 :func:`session_workspace_fact`：
+        ``meta.workspace`` → file_journals → 本机进程默认（启动权威），远程空
+        workspace 不套用本机默认。两条路径同一规则，旧空 workspace 会话在
+        增量维护与重建里才会归并到同一个节点。
+        """
         from runtime.category_tree_builder import (
-            _normalize_workspace, month_key, normalize_environment)
+            month_key, normalize_environment, session_workspace_fact)
         meta: dict = {}
         conv_path = os.path.join(self._chats_dir, session_id, "conversation.json")
         try:
@@ -536,8 +542,20 @@ class SessionManager:
         created = str(meta.get("created_at") or "")
         if not created:
             created = str((self._read_index().get(session_id) or {}).get("created_at") or "")
+        environment_id = str(meta.get("remote_env") or "").strip()
+        # 文件 journal 兜底：meta 没有 workspace 时，取该会话真实改过的文件所在目录
+        journal_ws = ""
+        try:
+            from pathlib import Path
+            from runtime.category_tree_builder import _load_file_journal
+            journal_ws = _load_file_journal(
+                Path(os.path.join(self._chats_dir, session_id)))[1]
+        except Exception:  # pragma: no cover - journal 读取尽力而为
+            journal_ws = ""
+        workspace, _source = session_workspace_fact(
+            meta.get("workspace"), environment_id, journal_ws)
         return (
-            _normalize_workspace(meta.get("workspace")),
+            workspace,
             normalize_environment(meta.get("remote_env")),
             month_key(created),
         )
@@ -560,13 +578,20 @@ class SessionManager:
         它——保证自动与手动生成的"所属目录"始终一致。
         """
         from runtime.category_tree_builder import (
-            TYPE_CATEGORY, TYPE_ENVIRONMENT, TYPE_HISTORY, TYPE_LABEL,
-            TYPE_LABELS, TYPE_MONTH, TYPE_WORKSPACE, UNKNOWN_CATEGORY_NAME,
-            UNKNOWN_WORKSPACE_NAME, _workspace_display_name,
-            environment_display_name)
+            LOCAL_ENVIRONMENT_KEY, TYPE_CATEGORY, TYPE_ENVIRONMENT, TYPE_HISTORY,
+            TYPE_LABEL, TYPE_LABELS, TYPE_MONTH, TYPE_WORKSPACE,
+            UNKNOWN_CATEGORY_NAME, UNKNOWN_WORKSPACE_NAME, WORKSPACE_KEY_SEP,
+            _normalize_workspace, _workspace_display_name, default_local_workspace,
+            environment_display_name, environment_id_for_key)
 
         sid = str(session_id)
         workspace, env_key, month = fields or self._session_fact_fields(sid)
+        # 环境容器/目录节点的 ``environment_id`` 是**前端路由用的原始环境标识**（增量
+        # 早期只写占位空串，前端从增量节点发起新会话/终端时就映射不到子端）。这里按
+        # 登记表回填：登记表里没有（环境已注销）就保持空占位，由聚合侧判定失效并报错，
+        # 不在树上伪造一个"看着能用"的值。
+        env_id = ("" if env_key == LOCAL_ENVIRONMENT_KEY
+                  else environment_id_for_key(self._chats_dir, env_key))
         changed = False
         roots = [r for r in data.get("tree") or [] if isinstance(r, dict)]
 
@@ -602,6 +627,22 @@ class SessionManager:
         # ---- 工作区目录：执行环境层（若存在）→ workspace 节点 → 未分类 ----
         ws_root = next((r for r in roots if str(r.get("type") or "") == TYPE_WORKSPACE),
                        None)
+        # 本机默认 workspace 的复合键：空 workspace 的本地会话按后端规则归并到这个
+        # 目录，前端要做同样的即时挂载就必须知道同一个值（自己猜会把默认目录挂成
+        # 「未指定工作区」）。默认值为空（未配置 AGENTS_WORKSPACE）时不写该字段。
+        default_ws = default_local_workspace()
+        if ws_root is not None and default_ws:
+            default_key = f"{LOCAL_ENVIRONMENT_KEY}{WORKSPACE_KEY_SEP}{default_ws}"
+            if str(ws_root.get("default_workspace_key") or "") != default_key:
+                ws_root["default_workspace_key"] = default_key
+                changed = True
+        # 归属收敛（**移动**语义）：会话换目录 / 换环境，或旧树里空 workspace、
+        # 未规范化的路径需要按真源重归并时，先把 sid 从身份不符的目录节点摘掉，
+        # 下面的补挂才会落到真源节点。只补不摘会让同一 sid 挂在两个 workspace 下：
+        # 成员数虚增、工作区聚合文档串会话。
+        if ws_root is not None and self._relocate_workspace_sid(
+                ws_root, sid, workspace, env_key):
+            changed = True
         if ws_root is not None and not subtree_has_sid(ws_root):
             kids = [c for c in ws_root.get("children") or [] if isinstance(c, dict)]
             if kids and all(str(c.get("type") or "") == TYPE_ENVIRONMENT for c in kids):
@@ -611,8 +652,15 @@ class SessionManager:
                     container = {"id": next_id(kids),
                                  "name": environment_display_name(env_key),
                                  "type": TYPE_ENVIRONMENT, "environment": env_key,
+                                 # 原始环境标识（URL/隧道 id）：前端据此把新会话/终端
+                                 # 路由到子端；登记表里没有时保持占位空串
+                                 "environment_id": env_id,
                                  "session_count": 0, "children": [], "stats": {}}
                     ws_root.setdefault("children", []).append(container)
+                    changed = True
+                elif env_id and not str(container.get("environment_id") or "").strip():
+                    # 早期增量挂载留下的占位空串：按登记表补齐（幂等，补过就不再动）
+                    container["environment_id"] = env_id
                     changed = True
             else:
                 container = ws_root
@@ -621,7 +669,7 @@ class SessionManager:
             want_name = workspace or UNKNOWN_WORKSPACE_NAME
             wnode = next(
                 (c for c in wkids
-                 if str(c.get("workspace") or "") == workspace
+                 if _normalize_workspace(c.get("workspace") or "") == workspace
                  or (not workspace and str(c.get("name") or "") == UNKNOWN_WORKSPACE_NAME)),
                 None)
             if wnode is None:
@@ -630,15 +678,38 @@ class SessionManager:
                          "name": _workspace_display_name(workspace, used)
                          if workspace else UNKNOWN_WORKSPACE_NAME,
                          "type": TYPE_WORKSPACE, "workspace": workspace,
+                         # 复合身份键：规范化 environment + workspace。同一路径在两个
+                         # 环境下是两个节点（两份聚合文档），不会串成员。
+                         "environment": env_key,
+                         "environment_id": env_id,
+                         "workspace_key": f"{env_key}{WORKSPACE_KEY_SEP}{workspace}",
                          "session_count": 0, "children": [], "stats": {}}
                 container.setdefault("children", []).append(wnode)
                 changed = True
-            wkids_raw = wnode.get("children") or []
-            if wkids_raw and all(not isinstance(k, dict) for k in wkids_raw):
-                # v5 形态：children 直接是会话 ID 列表
-                wnode.setdefault("children", []).append(sid)
             else:
-                # v6+ 形态：分类副本 + 未分类兜底
+                # 旧节点对齐真源：补复合键 + 规范化路径（缺键、带尾分隔符的旧节点
+                # 若不对齐，同一目录会出现两个节点，聚合文档与成员都会分叉）。
+                legacy_ws = str(wnode.get("workspace") or "")
+                if _normalize_workspace(legacy_ws) != legacy_ws:
+                    wnode["workspace"] = _normalize_workspace(legacy_ws)
+                    changed = True
+                if not wnode.get("workspace_key"):
+                    wnode["workspace_key"] = f"{env_key}{WORKSPACE_KEY_SEP}{workspace}"
+                    wnode.setdefault("environment", env_key)
+                    changed = True
+                if env_id and not str(wnode.get("environment_id") or "").strip():
+                    # 环境容器补了原始 id，目录节点也补：前端从任一节点发起新会话都要
+                    # 能路由到子端（登记表查不到时保持空占位，由聚合侧明确报失效）。
+                    wnode["environment_id"] = env_id
+                    changed = True
+            wkids_raw = wnode.get("children") or []
+            if not wkids_raw or all(not isinstance(k, dict) for k in wkids_raw):
+                # 扁平形态（v5 直挂 / v10 小 workspace 彻底扁平）：直接挂会话 id
+                if sid not in [str(k) for k in wkids_raw]:
+                    wnode.setdefault("children", []).append(sid)
+            else:
+                # v6+ 形态（大 workspace）：分类副本 + 未分类兜底，
+                # 之后 normalize_workspace_root 按全局阈值收敛形状。
                 copy_nodes = [c for c in wkids_raw if isinstance(c, dict)]
                 leaf = next((c for c in copy_nodes
                              if str(c.get("name") or "") == UNKNOWN_CATEGORY_NAME), None)
@@ -675,7 +746,58 @@ class SessionManager:
 
         return changed
 
-    def _collapse_category_copies(self, data: dict) -> bool:
+    def _relocate_workspace_sid(self, ws_root: dict, sid: str, workspace: str,
+                                env_key: str) -> bool:
+        """把 sid 从**身份不符**的 workspace 目录节点摘掉（换目录/换环境的收敛）。
+
+        真源是会话事实里的 (规范化 workspace, 规范化环境键)。补挂只负责"挂到对的
+        地方"，不摘旧就会让同一 sid 同时挂在两个目录节点下：目录成员数虚增、两份
+        工作区聚合文档互相串会话、删除时只摘掉一份。因此 attach/ensure 每次先搬迁
+        （摘不符）再补挂（挂到真源），最后由 normalize_workspace_root 收敛形状。
+
+        判定保守：节点没写 environment（单环境塌层的旧森林）时不比对环境，只按路径
+        搬迁；路径按同一套 ``_normalize_workspace`` 比较，所以旧树里空 workspace、
+        带尾分隔符的目录都能按事实重归并，不会反向抖动。
+        """
+        from runtime.category_tree_builder import (
+            TYPE_ENVIRONMENT, TYPE_WORKSPACE, _normalize_workspace)
+
+        def owns(node: dict, container_env: str) -> bool:
+            if _normalize_workspace(node.get("workspace") or "") != workspace:
+                return False
+            node_env = str(node.get("environment") or container_env or "")
+            return not node_env or node_env == env_key
+
+        def detach(node: dict) -> bool:
+            kids = node.get("children") or []
+            if any(isinstance(k, dict) for k in kids):
+                hit = False
+                for k in kids:
+                    if isinstance(k, dict) and detach(k):
+                        hit = True
+                return hit
+            if any(str(k) == sid for k in kids):
+                node["children"] = [k for k in kids if str(k) != sid]
+                return True
+            return False
+
+        changed = False
+        containers = [ws_root] + [c for c in ws_root.get("children") or []
+                                  if isinstance(c, dict)
+                                  and str(c.get("type") or "") == TYPE_ENVIRONMENT]
+        for container in containers:
+            env_of = "" if container is ws_root else str(container.get("environment") or "")
+            for wnode in [c for c in container.get("children") or []
+                          if isinstance(c, dict)
+                          and str(c.get("type") or "") == TYPE_WORKSPACE
+                          and "workspace" in c]:
+                if owns(wnode, env_of):
+                    continue
+                if detach(wnode):
+                    changed = True
+        return changed
+
+    def _collapse_category_copies(self, data: dict) -> int:
         """分类合并（收缩维护）：会话数不超过末级门槛的分类子树就地收拢。
 
         门槛与构建期同一语义：``dynamic_max_leaf(总分类会话数)``，即
@@ -683,21 +805,34 @@ class SessionManager:
         原来靠拆分撑开的层级可能只剩几个会话，继续保留全深度只是让使用
         者白白穿透；收拢到子树会话数不超过门槛的最高分类节点为止。与
         构建期的 ``workspace_category_children`` 合并步同一函数，幂等。
+
+        同一门槛顺带驱动 **workspace 目录节点收敛**（normalize_workspace_root）：
+        小 workspace 彻底扁平为去重会话 id、大 workspace 保持纯分类副本；删除
+        变小 / 新增变大 / 搬移 / 镜像分类之后都回到同一形状，且不出现 str 与
+        dict 混用。返回是否发生变化（幂等：内容不变时第二次返回 False）。
         """
         from runtime.category_tree_builder import (
             TYPE_CATEGORY, TYPE_WORKSPACE, collapse_small_category_subtrees,
-            dynamic_max_leaf, subtree_session_count)
+            dynamic_max_leaf, normalize_workspace_root, subtree_session_count)
 
         roots = [r for r in data.get("tree") or [] if isinstance(r, dict)]
-        total = sum(subtree_session_count(r) for r in roots
-                    if str(r.get("type") or "") == TYPE_CATEGORY)
+        category_total = sum(subtree_session_count(r) for r in roots
+                             if str(r.get("type") or "") == TYPE_CATEGORY)
+        ws_root = next((r for r in roots
+                        if str(r.get("type") or "") == TYPE_WORKSPACE), None)
+        # 全局门槛按语料规模取：工作区根里可能有还没进主题根的会话
+        total = max(category_total,
+                    subtree_session_count(ws_root) if ws_root else 0)
         if total <= 0:
             return False
         threshold = dynamic_max_leaf(total)
         changed = False
         for r in roots:
-            if str(r.get("type") or "") in (TYPE_CATEGORY, TYPE_WORKSPACE):
+            if str(r.get("type") or "") == TYPE_CATEGORY:
                 if collapse_small_category_subtrees(r.get("children") or [], threshold):
+                    changed = True
+            elif r is ws_root:
+                if normalize_workspace_root(r, threshold):
                     changed = True
         return changed
 
@@ -820,13 +955,19 @@ class SessionManager:
             changed = True
         return changed
 
-    def ensure_session_facts(self, session_id: str) -> bool:
+    def ensure_session_facts(self, session_id: str,
+                             fields: Optional[tuple] = None) -> bool:
         """把新会话增量补挂进 tree.json 的工作区目录与会话历史根。
 
         主题分类由标题生成链路（generate_title → attach_session_to_category）
         负责；这里只保证纯事实根（工作区目录/月份历史）不依赖 LLM 就有入口，
         未分类会话在工作区目录副本下落到"未分类"节点。tree.json 不存在时
         静默跳过（首次构建由后台版本门控完成）。
+
+        ``fields=(workspace, env_key, month)``：调用方**已经知道执行目标**时直接给出
+        （新建请求带 workspace / remote_env 就是这种情况）。不给时建档这一刻会话目录里
+        还没有 meta，只能按进程默认兜 —— 新会话先挂到默认目录、下一次整树重建才归位，
+        与前端当场按选中节点挂出来的位置不一致（前端本地挂载记的路径也随之失效）。
         """
         try:
             with open(self._category_tree_path, "r", encoding="utf-8") as fh:
@@ -836,7 +977,11 @@ class SessionManager:
         if not isinstance(data, dict) or not isinstance(data.get("tree"), list):
             return False
         try:
-            changed = self._apply_session_facts(data, session_id)
+            changed = self._apply_session_facts(data, session_id, fields)
+            # 事实挂载后按同一全局动态阈值收敛：小 workspace 直挂去重 sid、大
+            # workspace 保持纯分类副本（不出现 str/dict 混用），主题侧同理收拢。
+            if self._collapse_category_copies(data):
+                changed = True
         except Exception as exc:
             logger.warning("ensure_session_facts: 补挂失败 (session=%s): %s", session_id, exc)
             return False
@@ -1233,7 +1378,10 @@ class SessionManager:
     # ------------------------------------------------------------------
 
     def on_session_created(self, session_id: str, first_user_message: Optional[str] = None,
-                           source_labels: Optional[list] = None) -> None:
+                           source_labels: Optional[list] = None,
+                           workspace_origin: str = "",
+                           workspace: Optional[str] = None,
+                           remote_env: Optional[str] = None) -> None:
         """新会话创建后调用，在 index.json 中新增对应的 SessionIndexEntry。
 
         Args:
@@ -1242,6 +1390,12 @@ class SessionManager:
             source_labels: 来源标签（标签节点"发起新会话"时随请求带上）。非空时在
                 建档同一步写入 index.json 的 ``labels`` 并挂载 tree.json 标签根，
                 而不是只在前端草稿上显示一次；失败只告警，不回滚已建的会话。
+            workspace_origin: 来源工作区（工作区节点"发起新会话"时随请求带上的
+                ``environment||workspace`` 复合键）。与 source_labels 完全分离，
+                不并入标签；仅用于新建/派生会话在侧边栏工作区树里的归属。
+            workspace / remote_env: 本轮请求**实际**的执行目录与执行环境 id（已按
+                workspace_origin 强制过）。只用于建档时的增量补挂，让 tree.json 第一刻就
+                落在选中的节点上；不传则沿用"从会话 meta 读事实"的旧行为。
         """
         from runtime.common import now_iso
         now = now_iso()
@@ -1267,9 +1421,21 @@ class SessionManager:
             self._write_index(index)
         except Exception as exc:
             logger.warning("on_session_created: 写入 index.json 失败 (session=%s): %s", session_id, exc)
-        # 新会话立即进入工作区目录与会话历史事实根（不依赖 LLM 标题/分类链路）
+        # 新会话立即进入工作区目录与会话历史事实根（不依赖 LLM 标题/分类链路）。
+        # 请求已经带着执行目标（workspace / remote_env）时把事实一并交给补挂：
+        # 建档这一刻 conversation.json 还没有 meta，只按 meta 读会退到进程默认目录，
+        # 于是「从某个工作区节点新建」的会话先挂错地方，下一次整树重建才归位 ——
+        # 前端当场按选中节点挂出来的那一行与树上的位置就对不上（本地挂载路径失效）。
+        fields = None
+        known_ws = str(workspace or "").strip()
+        known_env = str(remote_env or "").strip()
+        if known_ws or known_env:
+            from runtime.category_tree_builder import (
+                month_key, normalize_environment, session_workspace_fact)
+            resolved_ws, _src = session_workspace_fact(known_ws, known_env)
+            fields = (resolved_ws, normalize_environment(known_env), month_key(now))
         try:
-            self.ensure_session_facts(session_id)
+            self.ensure_session_facts(session_id, fields=fields)
         except Exception as exc:
             logger.warning("on_session_created: 补挂事实根失败 (session=%s): %s", session_id, exc)
         # 来源标签：与建档同步落 index.json + tree.json 标签根。放在事实根之后，
@@ -1281,6 +1447,34 @@ class SessionManager:
             except Exception as exc:  # noqa: BLE001 - 建档已成功，标签不阻塞推理
                 logger.warning("on_session_created: 来源标签落盘失败 (session=%s): %s",
                                session_id, exc)
+        # 工作区来源：**独立字段 workspace_origin**（规范化 environment+workspace
+        # 复合键），与 labels/source_labels 完全分离 —— 从工作区节点新建的会话
+        # 不会因此多出标签；聚合成员收敛据此判定"已改去别的工作区"。
+        origin = str(workspace_origin or "").strip()
+        if origin:
+            try:
+                self.set_session_workspace_origin(session_id, origin)
+            except Exception as exc:  # noqa: BLE001 - 建档已成功，来源不阻塞推理
+                logger.warning("on_session_created: 工作区来源落盘失败 (session=%s): %s",
+                               session_id, exc)
+
+    def set_session_workspace_origin(self, session_id: str, workspace_key: str) -> str:
+        """记录/清除会话的工作区来源（规范化 environment+workspace 复合键）。
+
+        写在 index.json 的 ``workspace_origin`` 字段上，**不**写入 labels /
+        conversation meta 的 source_labels；空值清除。返回清洗后的值。
+        """
+        index = self._read_index()
+        entry = index.get(session_id)
+        if not isinstance(entry, dict):
+            raise FileNotFoundError(f"Session not in index: {session_id}")
+        key = str(workspace_key or "").strip()
+        if key:
+            entry["workspace_origin"] = key
+        else:
+            entry.pop("workspace_origin", None)
+        self._write_index(index)
+        return key
 
     def on_session_forked(
         self,

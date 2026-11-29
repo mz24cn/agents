@@ -1382,21 +1382,67 @@ def decode_forwarded_context(raw: Optional[str]) -> dict:
 # ---------------------------------------------------------------------------
 
 
+# 进程级默认 workspace 的显式入口（测试/CLI 可控，见 get_default_workspace）。
+DEFAULT_WORKSPACE_ENV = "AGENTS_WORKSPACE"
+SESSION_DEFAULT_WORKSPACE_ENV = "AGENTS_SESSION_WORKSPACE"
+_default_workspace_override: "str | None" = None
+
+
+def set_default_workspace(path) -> None:
+    """Pin the process-level default workspace (CLI ``--default-workspace``、测试)。
+
+    传 ``None``/空串撤销显式设置，回到启动时的解析规则。
+    """
+    global _default_workspace_override
+    _default_workspace_override = (str(path or "").strip() or None)
+
+
+def get_default_workspace() -> str:
+    """Process-level *default* workspace —— 与服务启动时的权威 workspace 一致。
+
+    app.py 启动时选定 ``workspace_dir`` → 写入 ``AGENTS_WORKSPACE`` → ``os.chdir``，
+    因此环境变量与进程 cwd 是同一事实的两个投影，解析顺序与之一致：
+
+      1. 显式覆盖：``set_default_workspace()`` / ``AGENTS_SESSION_WORKSPACE``；
+      2. ``AGENTS_WORKSPACE``（存在且为目录时采用）；
+      3. 进程 cwd 的 realpath（启动已 chdir 到权威 workspace）；
+      4. 无法确定 → ``""``：调用方落到"未指定工作区"桶，**不自行猜路径**。
+
+    线程级请求 workspace **不参与**：那是单个会话自己的执行 workspace，不能冒充
+    全局默认（否则某个会话选过的路径会变成其它空 workspace 会话的归属）。
+    """
+    override = str(_default_workspace_override or "").strip()
+    if override:
+        # 显式 pin（CLI ``--default-workspace`` / 测试）按字面生效，不做 isdir 校验：
+        # 否则"可控"就变成"必须先建目录"，CLI 预置未来路径与单元测试都无从表达。
+        return os.path.realpath(os.path.abspath(os.path.expanduser(override)))
+    candidate = str(os.environ.get(SESSION_DEFAULT_WORKSPACE_ENV, "") or "").strip()
+    if candidate and not os.path.isdir(candidate):
+        candidate = ""
+    if not candidate:
+        candidate = str(os.environ.get(DEFAULT_WORKSPACE_ENV, "") or "").strip()
+        if candidate and not os.path.isdir(candidate):
+            candidate = ""
+    if not candidate:
+        candidate = os.getcwd()
+    if not candidate or not os.path.isdir(candidate):
+        return ""
+    return os.path.realpath(os.path.abspath(os.path.expanduser(candidate)))
+
+
 def get_workspace() -> str:
     """Return the current workspace directory.
 
     Resolution order:
     1. ``_thread_local.workspace`` (set per-request via ``set_request_context``)
-    2. ``AGENTS_WORKSPACE`` environment variable
-    3. ``os.getcwd()``
+    2. 进程级默认 workspace（``get_default_workspace()``：显式覆盖 →
+       ``AGENTS_WORKSPACE`` → 进程 cwd）
 
     The result is always ``os.path.realpath``'d.
     """
     raw = getattr(_thread_local, "workspace", "") or ""
     if not raw:
-        raw = os.environ.get("AGENTS_WORKSPACE", "") or ""
-    if not raw:
-        raw = os.getcwd()
+        raw = get_default_workspace() or os.getcwd()
     return os.path.realpath(raw)
 
 

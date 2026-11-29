@@ -81,8 +81,14 @@ def _check_invariants(tree: list[dict], sids: set, max_leaf: int = 10) -> int:
     return terminals
 
 
-def _rows_from(chats_dir: Path):
-    return builder.load_sessions(chats_dir)
+def _rows_from(chats_dir: Path, **kwargs):
+    """行加载：``default_workspace=""`` 显式禁用"本机默认 workspace"兜底。
+
+    默认解析在生产里来自启动执行目录（AGENTS_WORKSPACE / 进程 cwd）；测试进程的
+    cwd 是仓库根，若不显式禁用，空 workspace 的会话会被归到仓库根这个"幻影
+    工作区"，掩盖未指定工作区的断言。
+    """
+    return builder.load_sessions(chats_dir, **kwargs)
 
 
 def _cat_roots(doc: dict) -> list[dict]:
@@ -128,7 +134,9 @@ def test_forest_roots_workspace_and_terminal(tmp_path):
     _add_workspace_and_journal(chats, sids[:5], "/root/ws/alpha/proj", "src/a.py")
     _add_workspace_and_journal(chats, sids[5:8], "/root/ws/beta/proj", "src/b.py")
 
-    doc = builder.build_document(_rows_from(chats), max_leaf=10, seed=137)
+    # default_workspace="" 关掉"本机默认"兜底，留出的空 workspace 才落到未指定桶
+    doc = builder.build_document(_rows_from(chats, default_workspace=""),
+                                 max_leaf=10, seed=137)
     roots = _forest_roots(doc)
     assert list(roots) == ["主题", "工作区", "标签", "本地终端", "会话历史"]
     assert roots["主题"]["id"] == 1 and roots["主题"]["type"] == "category"
@@ -164,8 +172,14 @@ def test_forest_roots_workspace_and_terminal(tmp_path):
 
     for c in ws_children:
         assert c["type"] == "workspace"
+        # v10：目录节点携带规范化复合身份（环境 + 路径），前端/聚合都以此为准
+        assert c["environment"] == "local"
+        assert c["workspace_key"] == f"local||{c['workspace']}"
         _collect_ws(c)
     assert mounted == set(sids)  # 全部会话在工作区根下都有归属
+    # v10：会话数不超过全局动态阈值 → 彻底扁平（不穿透主题分类）
+    for c in ws_children:
+        assert all(isinstance(k, str) for k in c["children"])
     # 叶子 category 路径已带上"主题"根前缀
     leaf = _cat_roots(doc)[0]
     while isinstance(leaf["children"][0], dict):
@@ -190,7 +204,10 @@ def test_workspace_nodes_host_filtered_category_copies():
         {"sid": "s3", "workspace": "/w/two"}, {"sid": "s4", "workspace": "/w/two"},
         {"sid": "s5", "workspace": "/w/one"},  # 不在主题树中 → 兜底"未分类"
     ]
-    root = builder.build_workspace_root(rows, category_roots=category_roots)
+    # max_leaf=1：本例会话数很小，若不显式抬高门槛就会被"小 workspace 彻底扁平"
+    # 规则直接挂 sid；这里要考察的是大 workspace 的分类副本形态。
+    root = builder.build_workspace_root(rows, category_roots=category_roots,
+                                        max_leaf=1)
     one = next(c for c in root["children"] if c["workspace"] == "/w/one")
     two = next(c for c in root["children"] if c["workspace"] == "/w/two")
     # one 只有 s1/s2 命中子分类A：B 被剪除，父分类保留；s5 进"未分类"
@@ -1192,14 +1209,453 @@ def test_collapse_tolerates_mixed_children_without_losing_sessions():
 
 
 def test_workspace_category_copy_collapses_small_subtrees():
+    """大 workspace 保留分类副本，但副本内小子树仍收敛到最高可容纳节点。"""
+    small = ["s1", "s2", "s3"]
+    big = [f"a{i}" for i in range(1, 11)]
+    category_roots = [
+        _cat(1, "L1", [
+            _cat(1, "L2", [_cat(1, "L3", list(small))]),
+            _cat(2, "L4", [_cat(1, "L5", list(big))]),
+        ]),
+    ]
+    copied = builder.workspace_category_children(
+        category_roots, small + big, max_leaf=10)   # 13 > 10 → 保留分类副本
+    assert [c["name"] for c in copied] == ["L1"]
+    l2, l4 = copied[0]["children"]
+    assert l2["children"] == small        # L2(3) 在最高可容纳节点收拢，L3 不再穿透
+    assert l2["session_count"] == 3
+    assert l4["children"] == big          # L4(10) 恰好 <= 门槛也收拢
+    # 副本独立：原主题树不被改动
+    assert category_roots[0]["children"][0]["children"][0]["children"] == small
+
+
+def test_small_workspace_flattens_to_direct_session_ids():
+    """小 workspace（含未指定桶）彻底扁平：children 直接是去重 sid。"""
     category_roots = [
         _cat(1, "L1", [_cat(1, "L2", [_cat(1, "L3", ["s1", "s2", "s3"])])]),
     ]
-    flat = builder.workspace_category_children(category_roots, ["s1", "s2", "s3"], max_leaf=10)
-    assert len(flat) == 1
-    assert flat[0]["id"] == 1  # 沿用原顶层分类 id
-    assert flat[0]["children"] == ["s1", "s2", "s3"]
-    assert flat[0]["session_count"] == 3
+    # 3 个会话 <= 全局阈值(10)：不再穿透主题分类，也不留"未分类"壳
+    assert builder.workspace_category_children(
+        category_roots, ["s3", "s1", "s2", "s1"], max_leaf=10) == ["s3", "s1", "s2"]
+    rows = [{"sid": "s1", "workspace": "/w/one"}, {"sid": "s2", "workspace": "/w/one"},
+            {"sid": "s3", "workspace": ""}, {"sid": "s4", "workspace": ""}]
+    root = builder.build_workspace_root(rows, category_roots=category_roots)
+    by_ws = {c["workspace"]: c for c in root["children"]}
+    assert by_ws["/w/one"]["children"] == ["s1", "s2"]
+    # 未指定工作区同样扁平
+    unknown = by_ws[""]
+    assert unknown["name"] == builder.UNKNOWN_WORKSPACE_NAME
+    assert unknown["children"] == ["s3", "s4"]
+    assert unknown["workspace_key"] == "local||"
     # 不给门槛：保持 v6 原层级（旧调用方语义）
     deep = builder.workspace_category_children(category_roots, ["s1", "s2", "s3"])
     assert deep[0]["children"][0]["children"][0]["children"] == ["s1", "s2", "s3"]
+
+
+# ---------------------------------------------------------------------------
+# 工作区身份：规范化 environment + workspace 复合键
+# ---------------------------------------------------------------------------
+
+def test_workspace_key_is_normalized_composite():
+    """聚合身份 = 规范化环境 + 规范化路径；缺省即本地 + 未指定。"""
+    assert builder.workspace_key("LOCAL", "/w/same/") == "local||/w/same"
+    assert builder.workspace_key("http://10.0.0.9:7988/", "/w/same") == \
+        "10.0.0.9:7988||/w/same"
+    assert builder.workspace_key(None, None) == "local||"
+    # 环境标识的常见写法（带协议/尾斜杠/大小写）都归一到同一个键
+    assert builder.normalize_environment("http://10.0.0.9:7988/") == \
+        builder.normalize_environment("10.0.0.9:7988")
+    assert builder.workspace_key("", "C:\\proj\\") == "local||C:\\proj"
+
+
+def test_same_workspace_path_in_two_environments_is_two_nodes():
+    """同一路径在两个环境下是两个节点、两份身份：会话与路由字段都不串。"""
+    rows = [
+        {"sid": "s1", "workspace": "/w/same", "environment": "local",
+         "environment_id": ""},
+        {"sid": "s3", "workspace": "/w/same/", "environment": "LOCAL",
+         "environment_id": ""},  # 规范化后与 s1 同一节点
+        {"sid": "s2", "workspace": "/w/same", "environment": "10.0.0.9:7988",
+         "environment_id": "http://10.0.0.9:7988"},
+    ]
+    root = builder.build_workspace_root(rows)
+    envs = root["children"]
+    assert [e["environment"] for e in envs] == ["local", "10.0.0.9:7988"]
+    assert envs[0]["environment_id"] == ""  # 本地层不带路由 id
+    assert envs[1]["environment_id"] == "http://10.0.0.9:7988"
+    local_ws, remote_ws = envs[0]["children"][0], envs[1]["children"][0]
+    assert local_ws["workspace_key"] == "local||/w/same"
+    assert remote_ws["workspace_key"] == "10.0.0.9:7988||/w/same"
+    assert local_ws["environment_id"] == ""
+    assert remote_ws["environment_id"] == "http://10.0.0.9:7988"
+    assert local_ws["children"] == ["s1", "s3"]
+    assert remote_ws["children"] == ["s2"]
+    assert root["stats"]["environment_count"] == 2
+
+
+def test_two_environments_same_path_yield_two_documents(tmp_path):
+    """同一 /w/same 在本地与远端是两个节点：成员、路由 id、复合键都不串。"""
+    chats = tmp_path / "chats"
+    chats.mkdir()
+    sids = _make_topics(chats, ["alphaworkxx", "betaworkyy"], per_topic=3)
+    _set_session_meta(chats, sids[:3], workspace="/w/same")
+    _set_session_meta(chats, sids[3:], workspace="/w/same",
+                      remote_env="http://10.0.0.9:7988")
+    doc = builder.build_document(
+        _rows_from(chats), max_leaf=10, seed=7,
+        remote_envs=[{"id": "http://10.0.0.9:7988", "display_name": "E9"}])
+    ws_root = next(r for r in doc["tree"] if r.get("name") == "工作区")
+    nodes = _ws_key_nodes(ws_root)
+    assert sorted(nodes) == ["10.0.0.9:7988||/w/same", "local||/w/same"]
+    assert sorted(nodes["local||/w/same"]["children"]) == sorted(sids[:3])
+    assert sorted(nodes["10.0.0.9:7988||/w/same"]["children"]) == sorted(sids[3:])
+    assert nodes["local||/w/same"]["environment_id"] == ""
+    assert nodes["10.0.0.9:7988||/w/same"]["environment_id"] == "http://10.0.0.9:7988"
+
+
+# ---------------------------------------------------------------------------
+# 默认 workspace 事实（启动权威来源；远程空 workspace 不套用本机默认）
+# ---------------------------------------------------------------------------
+
+def test_session_workspace_fact_rules():
+    """meta > file_journal > 本机默认；远程空 workspace 保持空（不猜本机路径）。"""
+    fact = builder.session_workspace_fact
+    # 本机空 workspace → 启动权威默认值（来源标记 process_default）
+    assert fact("", "", journal_workspace="",
+                default_workspace="/srv/proj/") == ("/srv/proj", "process_default")
+    # 远程空 workspace → 仍是空（落"未指定"，不能被本机目录冒充）
+    assert fact("", "http://10.0.0.9:7988", journal_workspace="",
+                default_workspace="/srv/proj") == ("", "")
+    # file_journal 兜底优先于默认值，且保留原始路径风格
+    assert fact("", "", journal_workspace="C:\\proj\\app",
+                default_workspace="/srv/proj") == ("C:\\proj\\app", "journal")
+    # meta 里已有 workspace 时优先，且做同样的规范化
+    assert fact("/w/two/", "", journal_workspace="/ignored",
+                default_workspace="/srv/proj") == ("/w/two", "meta")
+    # 无配置（罕见情形）不猜路径
+    assert fact("", "", journal_workspace="", default_workspace="") == ("", "")
+    # 缺省参数：按启动规则解析（测试进程 cwd 是仓库根）
+    assert fact("") == (builder.default_local_workspace(), "process_default")
+
+
+def test_default_local_workspace_follows_startup_authority(monkeypatch, tmp_path):
+    """显式配置可控：pin 覆盖 > AGENTS_SESSION_WORKSPACE > 进程 cwd。"""
+    from runtime import common
+
+    # 1) 进程级显式 pin：按字面生效（测试/CLI 可预置尚未创建的目录）
+    common.set_default_workspace(str(tmp_path / "pinned"))
+    try:
+        assert common.get_default_workspace() == str(tmp_path / "pinned")
+    finally:
+        common.set_default_workspace(None)
+
+    # 2) 环境变量：启动配置必须指向真实目录
+    env_ws = tmp_path / "envws"
+    env_ws.mkdir()
+    monkeypatch.setenv(common.SESSION_DEFAULT_WORKSPACE_ENV, str(env_ws))
+    assert common.get_default_workspace() == str(env_ws)
+    #    不存在的配置值不采信（宁可落"未指定"，也不虚构工作区）
+    monkeypatch.setenv(common.SESSION_DEFAULT_WORKSPACE_ENV,
+                       str(tmp_path / "not-there"))
+    monkeypatch.setenv(common.DEFAULT_WORKSPACE_ENV, str(tmp_path / "also-not"))
+    assert common.get_default_workspace() == str(Path(common.os.getcwd()))
+
+    # 3) 没有任何配置：取进程 cwd（app.py 启动时已 chdir 到权威 workspace）
+    monkeypatch.delenv(common.SESSION_DEFAULT_WORKSPACE_ENV, raising=False)
+    monkeypatch.delenv(common.DEFAULT_WORKSPACE_ENV, raising=False)
+    assert common.get_default_workspace() == str(Path(common.os.getcwd()))
+
+    # 线程级请求 workspace 不得冒充全局默认
+    common.set_request_context(workspace=str(tmp_path / "request-only"))
+    try:
+        assert common.get_default_workspace() != str(tmp_path / "request-only")
+    finally:
+        common.set_request_context(workspace="")
+
+
+def test_load_sessions_applies_default_only_to_local_empty(tmp_path):
+    """旧数据里的空 workspace 会话重归并到默认路径；远程空 workspace 仍是未指定。"""
+    chats = tmp_path / "chats"
+    chats.mkdir()
+    sids = _make_topics(chats, ["alphaworkxx", "betaworkyy"], per_topic=2)
+    _set_session_meta(chats, sids[1:2], remote_env="http://10.0.0.9:7988")
+
+    rows = {r["sid"]: r for r in
+            _rows_from(chats, default_workspace="/srv/proj")}
+    local = rows[sids[0]]
+    assert local["workspace"] == "/srv/proj"
+    assert local["workspace_source"] == "process_default"
+    remote = rows[sids[1]]
+    assert remote["workspace"] == ""
+    assert remote["environment"] == "10.0.0.9:7988"
+    assert remote["environment_id"] == "http://10.0.0.9:7988"
+    assert remote["workspace_source"] == ""
+
+    # 默认解析可控：显式空串 → 本机空会话也落"未指定工作区"
+    fallback = {r["sid"]: r for r in _rows_from(chats, default_workspace="")}
+    assert fallback[sids[0]]["workspace"] == ""
+
+
+def test_workspace_root_uses_default_local_workspace(tmp_path):
+    """默认路径出现在工作区根里（旧空 workspace 会话重归并），不再有未指定桶。"""
+    chats = tmp_path / "chats"
+    chats.mkdir()
+    sids = _make_topics(chats, ["alphaworkxx", "betaworkyy"], per_topic=2)
+    doc = builder.build_document(_rows_from(chats, default_workspace="/srv/proj"),
+                                 max_leaf=10, seed=7, remote_envs=[])
+    ws_root = next(r for r in doc["tree"] if r.get("name") == "工作区")
+    names = {c["name"] for c in ws_root["children"]}
+    assert "proj" in names and builder.UNKNOWN_WORKSPACE_NAME not in names
+    node = ws_root["children"][0]
+    assert node["workspace"] == "/srv/proj"
+    assert node["workspace_key"] == "local||/srv/proj"
+    assert sorted(node["children"]) == sorted(sids)
+    # 权威字段：默认目录的复合键写在根上，前端的即时挂载直接读它，不自己猜默认值
+    assert ws_root["default_workspace_key"] == "local||/srv/proj"
+
+
+def test_workspace_root_default_key_falls_back_to_process_default(tmp_path):
+    """行里没有 process_default 标记时，根上的默认键退回进程级默认（同一口径）。"""
+    chats = tmp_path / "chats"
+    chats.mkdir()
+    rows = [{"sid": "s1", "workspace": "/w/a"}, {"sid": "s2", "workspace": "/w/b"}]
+    root = builder.build_workspace_root(rows)
+    assert root["default_workspace_key"] == (
+        f"local{builder.WORKSPACE_KEY_SEP}{builder.default_local_workspace()}")
+
+
+def test_environment_id_for_key_reads_registry_only(tmp_path):
+    """环境键 → 可路由原始标识：只认登记表；未登记（已注销）返回空，不伪造。"""
+    (tmp_path / "remote_envs.json").write_text(json.dumps(
+        {"envs": [{"id": "http://10.0.0.1:8080", "name": "gpu"}]}), "utf-8")
+    # 协议头差异归一后仍能命中登记表里的原始写法
+    assert builder.environment_id_for_key(tmp_path, "10.0.0.1:8080") == "http://10.0.0.1:8080"
+    assert builder.environment_id_for_key(tmp_path, "http://10.0.0.1:8080") == "http://10.0.0.1:8080"
+    # 已注销环境：宁可空占位（聚合侧据此明确报失效），不猜一个连不上的 id
+    assert builder.environment_id_for_key(tmp_path, "10.0.0.9:7988") == ""
+    # 本地环境本来就不需要路由标识
+    assert builder.environment_id_for_key(tmp_path, "local") == ""
+    assert builder.environment_id_for_key(tmp_path, "") == ""
+
+
+# ---------------------------------------------------------------------------
+# 增量收敛：删除变小 / 新增变大 / 外部混合 children
+# ---------------------------------------------------------------------------
+
+def test_workspace_convergence_shrink_grow_and_mixed_children():
+    sids = [f"s{i}" for i in range(1, 7)]
+    cats = [_cat(1, "A", [_cat(1, "A1", list(sids))])]
+    rows = [{"sid": s, "workspace": "/w/big"} for s in sids]
+
+    root = builder.build_workspace_root(rows, category_roots=cats, max_leaf=3)
+    node = root["children"][0]
+    assert all(isinstance(k, dict) for k in node["children"])  # 6 > 3 → 分类副本
+    assert builder.workspace_subtree_sids(node) == sids
+
+    # 删除到阈值内 → 扁平，不丢 sid
+    node["children"] = [_cat(1, "A1", ["s1", "s2"])]
+    assert builder.normalize_workspace_root(root, 3) is True
+    assert node["children"] == ["s1", "s2"]
+    assert node["session_count"] == 2
+
+    # 又长回阈值外 → 重新挂分类副本（增量维护与构建同一规则）
+    node["children"] = list(sids)
+    node["children"] = builder.workspace_category_children(cats, node["children"], 3)
+    assert all(isinstance(k, dict) for k in node["children"])
+    assert builder.workspace_subtree_sids(node) == sids
+
+    # 混合 children（旧文档/外部编辑）+ 小 workspace → 一律扁平成 sid
+    node["children"] = [_cat(1, "A1", ["s1"]), "s9"]
+    assert builder.normalize_workspace_root(root, 3) is True
+    assert all(isinstance(k, str) for k in node["children"])
+    assert builder.workspace_subtree_sids(node) == ["s1", "s9"]
+
+    # 混合 children + 大 workspace → 裸 sid 收进"未分类"，两类子节点不再混用
+    node["children"] = [_cat(1, "A1", ["s1"]), "s9"]
+    assert builder.normalize_workspace_root(root, 1) is True
+    assert all(isinstance(k, dict) for k in node["children"])
+    assert [c["name"] for c in node["children"]] == ["A1", builder.UNKNOWN_CATEGORY_NAME]
+    assert builder.workspace_subtree_sids(node) == ["s1", "s9"]
+
+    # 幂等
+    assert builder.normalize_workspace_root(root, 1) is False
+
+
+# ---------------------------------------------------------------------------
+# 版本迁移：只刷事实根，不重建主题
+# ---------------------------------------------------------------------------
+
+def test_migration_gating_respects_facts_min_version():
+    assert builder.TREE_VERSION > 9  # v10：工作区复合身份 + 彻底扁平
+    assert builder.FACTS_MIGRATION_MIN_VERSION == 5
+
+    def doc(version):
+        return {"version": version,
+                "tree": [{"id": 1, "name": "主题", "type": "category",
+                          "children": ["s1"]}]}
+
+    assert builder.document_is_migratable(doc(builder.TREE_VERSION - 1)) is True
+    assert builder.document_is_migratable(
+        doc(builder.FACTS_MIGRATION_MIN_VERSION)) is True
+    # 更旧版本（v1-v4：多分类挂载旧语义、没有事实根）仍按原本的重建路径处理
+    assert builder.document_is_migratable(
+        doc(builder.FACTS_MIGRATION_MIN_VERSION - 1)) is False
+    assert builder.document_is_migratable(doc(builder.TREE_VERSION)) is False
+    assert builder.document_is_migratable(doc(0)) is False
+    # 没有主题根 → 无从"只刷事实"
+    assert builder.document_is_migratable({"version": 9, "tree": []}) is False
+    assert builder.document_is_migratable(None) is False
+
+
+def _ws_key_nodes(root: dict) -> dict:
+    """工作区根下所有 workspace 目录节点：{workspace_key: node}。"""
+    out: dict = {}
+
+    def visit(node: dict) -> None:
+        for kid in node.get("children") or []:
+            if not isinstance(kid, dict):
+                continue
+            if kid.get("type") == builder.TYPE_WORKSPACE and "workspace" in kid:
+                out[kid["workspace_key"]] = kid
+            visit(kid)
+
+    visit(root)
+    return out
+
+
+def test_migrate_document_facts_only_preserves_topics_and_terminal(tmp_path):
+    """v9→v10 只重建事实根：主题分类与用户终端链原样保留，不重新聚类/命名。"""
+    chats = tmp_path / "chats"
+    chats.mkdir()
+    sids = _make_topics(chats, ["alphaworkxx", "betaworkyy"], per_topic=3)
+    _set_session_meta(chats, sids[:2], workspace="/w/one")
+    _set_session_meta(chats, sids[2:4], workspace="/w/one",
+                      remote_env="http://10.0.0.9:7988")
+    _set_session_meta(chats, sids[4:], workspace="/w/two")
+    rows = _rows_from(chats)
+
+    remote_envs = [{"id": "http://10.0.0.9:7988", "display_name": "E9"}]
+    doc = builder.build_document(rows, max_leaf=10, seed=137,
+                                 remote_envs=remote_envs)
+    doc["version"] = 9  # 上一版：workspace 节点没有复合身份，也不彻底扁平
+    before = _leaf_names(doc["tree"][0])
+    # 用户自建的终端链（terminal_layer）必须活过迁移
+    layer = builder.add_terminal_layer(doc, "http://10.0.0.9:7988",
+                                       "docker exec -it cc bash")
+    nested = builder.add_terminal_layer(doc, "http://10.0.0.9:7988", "wsl",
+                                        parent_uid=layer["uid"])
+    (chats / "tree.json").write_text(json.dumps(doc, ensure_ascii=False), "utf-8")
+
+    def boom(prompt: str) -> str:
+        raise AssertionError(f"事实根迁移不得调用 LLM: {prompt[:60]}")
+
+    migrated = builder.migrate_document(str(chats), rows=rows,
+                                        remote_envs=remote_envs)
+    assert migrated is not None
+    assert migrated["version"] == builder.TREE_VERSION
+    assert _leaf_names(next(r for r in migrated["tree"]
+                            if r.get("type") == "category")) == before
+
+    ws_root = next(r for r in migrated["tree"] if r.get("name") == "工作区")
+    nodes = _ws_key_nodes(ws_root)
+    assert sorted(nodes) == ["10.0.0.9:7988||/w/one", "local||/w/one",
+                             "local||/w/two"]
+    for key, node in nodes.items():
+        # 会话数 <= 全局阈值 → 彻底扁平，且不丢会话
+        assert all(isinstance(k, str) for k in node["children"]), key
+    assert sorted(nodes["local||/w/one"]["children"]) == sorted(sids[:2])
+    assert sorted(nodes["10.0.0.9:7988||/w/one"]["children"]) == sorted(sids[2:4])
+    assert nodes["10.0.0.9:7988||/w/one"]["environment_id"] == "http://10.0.0.9:7988"
+    assert nodes["local||/w/one"]["environment_id"] == ""
+
+    term = next(r for r in migrated["tree"] if r.get("type") == "terminal")
+    chain = [c.get("command") for c in
+             builder.terminal_layer_chain(migrated, "http://10.0.0.9:7988",
+                                          nested["uid"])]
+    assert chain == [None, "docker exec -it cc bash", "wsl"]
+
+
+def test_migrate_document_none_when_not_migratable(tmp_path):
+    """不可迁移（缺文件 / 版本太旧 / 已是当前版本）→ None，调用方回退完整重建。"""
+    rows = [{"sid": "s1", "workspace": "/w/one"}]
+    assert builder.migrate_document(str(tmp_path / "missing"), rows) is None
+    old = tmp_path / "old"
+    old.mkdir()
+    (old / "tree.json").write_text(json.dumps({"version": 4, "tree": []}), "utf-8")
+    assert builder.migrate_document(str(old), rows) is None
+    current = tmp_path / "current"
+    current.mkdir()
+    (current / "tree.json").write_text(json.dumps(
+        {"version": builder.TREE_VERSION, "tree": []}), "utf-8")
+    assert builder.migrate_document(str(current), rows) is None
+
+
+def _wait_for_tree_version(chats: Path, timeout: float = 120) -> dict | None:
+    import time
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            doc = json.loads((chats / "tree.json").read_text("utf-8"))
+        except (OSError, json.JSONDecodeError):
+            time.sleep(0.2)
+            continue
+        if doc.get("version") == builder.TREE_VERSION:
+            return doc
+        time.sleep(0.2)
+    return None
+
+
+def test_start_build_migrates_facts_without_reclustering(tmp_path):
+    """后台构建遇到旧版本号：走事实根迁移，主题命名不重跑。"""
+    chats = tmp_path / "chats"
+    chats.mkdir()
+    sids = _make_topics(chats, ["alphaworkxx", "betaworkyy"], per_topic=3)
+    _set_session_meta(chats, sids, workspace="/w/one")
+    doc = builder.build_document(_rows_from(chats), max_leaf=10, seed=137,
+                                 remote_envs=[])
+    doc["version"] = builder.TREE_VERSION - 1
+    doc["tree"][0]["children"][0]["name"] = "保留的主题名"
+    (chats / "tree.json").write_text(json.dumps(doc, ensure_ascii=False), "utf-8")
+
+    calls: list = []
+
+    def counting_llm(prompt: str) -> str:
+        calls.append(prompt)
+        return ""
+
+    builder.reset_state_for_tests()
+    assert builder.start_build(str(chats), llm=counting_llm) is True
+    tree = _wait_for_tree_version(chats)
+    assert tree is not None
+    assert not calls, "事实根迁移不应重新命名主题"
+    assert "保留的主题名" in _leaf_names(tree["tree"][0])
+    nodes = _ws_key_nodes(next(r for r in tree["tree"]
+                               if r.get("name") == "工作区"))
+    assert sorted(nodes) == ["local||/w/one"]
+    assert sorted(nodes["local||/w/one"]["children"]) == sorted(sids)
+
+
+def test_start_build_rebuilds_ancient_version(tmp_path):
+    """远低于 FACTS_MIGRATION_MIN_VERSION 的文档仍走完整重建（当年无事实根语义）。"""
+    chats = tmp_path / "chats"
+    chats.mkdir()
+    sids = _make_topics(chats, ["alphaworkxx", "betaworkyy"], per_topic=3)
+    _set_session_meta(chats, sids, workspace="/w/one")
+    doc = builder.build_document(_rows_from(chats), max_leaf=10, seed=137,
+                                 remote_envs=[])
+    doc["version"] = 3
+    doc["tree"][0]["children"][0]["name"] = "旧主题名不该保留"
+    (chats / "tree.json").write_text(json.dumps(doc, ensure_ascii=False), "utf-8")
+
+    calls: list = []
+
+    def counting_llm(prompt: str) -> str:
+        calls.append(prompt)
+        return ""
+
+    builder.reset_state_for_tests()
+    assert builder.start_build(str(chats), llm=counting_llm) is True
+    tree = _wait_for_tree_version(chats)
+    assert tree is not None
+    assert calls, "完整重建应重新命名主题"
+    assert "旧主题名不该保留" not in _leaf_names(tree["tree"][0])

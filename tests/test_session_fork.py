@@ -712,6 +712,13 @@ def test_fork_endpoint_creates_loadable_session(server) -> None:
     _seed_session(cm, parent)
     sm.on_session_created(parent, "first question")
     sm.set_title_manually(parent, "父会话标题")
+    # 事实根先就位（真实部署里 tree.json 由版本门控构建，增量挂载只往已有根里挂）：
+    # 派生会话建档时就该落进工作区目录与会话历史 —— 归属读的是**复制过来的
+    # conversation meta**，前端不需要为了"这条挂哪儿"再问一次后端。
+    sm.save_category_tree({"version": 10, "tree": [
+        {"id": 1, "name": "工作区", "type": "workspace", "children": []},
+        {"id": 2, "name": "会话历史", "type": "history", "children": []},
+    ]})
 
     status, body = _post(server, f"/v1/sessions/{parent}/fork",
                          {"message_index": 4, "timestamp": "2026-01-01T00:00:03"})
@@ -720,12 +727,31 @@ def test_fork_endpoint_creates_loadable_session(server) -> None:
     assert body["parent_session_id"] == parent
     assert body["title"] == "父会话标题"
     assert body["message_count"] == 5
+    # 派生会话自己的创建时刻一起回来：侧边栏按它挂进正确的历史月份，
+    # 不必从 session_id 前缀反推（前端也确实在读这个字段）。
+    assert body.get("created_at"), "fork 响应应带上派生会话的 created_at"
 
     # The fork is a first-class session: same load path the Sidebar uses.
     get_status, conversation = _get(server, f"/v1/sessions/{new_id}")
     assert get_status == 200
     assert len(conversation["messages"]) == 5
     assert conversation["meta"]["session_id"] == new_id
+    # 建档时补挂读的是**新会话目录里复制过来的 meta**：归属跟着父会话的执行事实，
+    # 不需要前端为了"这条挂哪儿"再问一次后端（前端本地挂载与树同一时刻同一节点）。
+    tree = sm.get_category_tree()
+    ws_root = next((t for t in tree["tree"] if t.get("type") == "workspace"), None)
+
+    def holds(node) -> bool:
+        stack = [node]
+        while stack:
+            for kid in (stack.pop().get("children") or []):
+                if isinstance(kid, dict):
+                    stack.append(kid)
+                elif str(kid) == new_id:
+                    return True
+        return False
+
+    assert ws_root is not None and holds(ws_root), "派生会话应已挂进工作区目录"
 
     list_status, listing = _get(server, "/v1/sessions?page=1&page_size=20")
     assert list_status == 200

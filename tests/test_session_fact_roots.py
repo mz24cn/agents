@@ -76,6 +76,34 @@ def _read_tree(chats_dir) -> dict:
     return json.loads((chats_dir / "tree.json").read_text("utf-8"))
 
 
+def _all_sids(node: dict) -> set:
+    """节点子树里的全部会话 id（v10 目录节点可能直挂 sid，也可能挂分类副本）。"""
+    found: set = set()
+    stack = [node]
+    while stack:
+        for k in stack.pop().get("children") or []:
+            if isinstance(k, dict):
+                stack.append(k)
+            else:
+                found.add(str(k))
+    return found
+
+
+def _pad_leaves(tree: dict, n: int = 41) -> list:
+    """给主题叶子与其工作区镜像叶子垫 n 条填充会话，把语料撑到合并门槛之上。
+
+    全局阈值 global_dynamic_max_leaf ≈ 5·log2(总数)：小语料必然被 v10 彻底扁平，
+    要看"分类副本/镜像迁移"就必须先撑规模，否则测的是小 workspace 直挂语义。
+    """
+    pad = [f"p{i:02d}" for i in range(n)]
+    topic_leaf = tree["tree"][0]["children"][0]["children"][0]
+    mirror_leaf = tree["tree"][1]["children"][0]["children"][0]["children"][0]["children"][0]
+    for leaf in (topic_leaf, mirror_leaf):
+        leaf["children"] = pad + list(leaf["children"])
+        leaf["session_count"] = len(leaf["children"])
+    return pad
+
+
 def _find(node: dict, pred, path=()):
     if pred(node):
         return node, path
@@ -139,22 +167,26 @@ def manager(tmp_path):
     return SessionManager(str(tmp_path))
 
 
-def test_ensure_session_facts_adds_unclassified_and_month(tmp_path, manager):
+def test_ensure_session_facts_flattens_small_workspace_and_month(tmp_path, manager):
     _write_tree(tmp_path, _v7_tree())
     _write_conversation(tmp_path, "s2")
 
     assert manager.ensure_session_facts("s2") is True
     doc = _read_tree(tmp_path)
 
-    # 工作区：新的 CosyVoice 目录节点（本地环境层下），兜底进"未分类"
+    # 工作区：新的 CosyVoice 目录节点（本地环境层下）。v10：小 workspace（含只有
+    # 一条会话的）彻底扁平——直接挂 sid，不再生成"未分类"镜像分类。
     hit = _find(doc["tree"][1], lambda n: n.get("name") == "CosyVoice")
     assert hit is not None
     wnode = hit[0]
     assert wnode["workspace"] == "/cc/CosyVoice"
-    leaves = [c for c in wnode["children"] if isinstance(c, dict)]
-    assert [c["name"] for c in leaves] == ["未分类"]
-    assert leaves[0]["children"] == ["s2"]
-    assert _ws_copy_leaf_ids(doc, "s2")
+    assert [c for c in wnode["children"] if isinstance(c, dict)] == []
+    assert wnode["children"] == ["s2"]
+    # 身份字段齐备：复合键是聚合/路由的唯一真源
+    assert wnode["environment"] == "local"
+    assert wnode["workspace_key"] == "local||/cc/CosyVoice"
+    # 扁平节点的"叶子"就是目录节点本身（没有分类副本层可走）
+    assert _ws_copy_leaf_ids(doc, "s2") == [[str(wnode["id"])]]
 
     # 会话历史：202611 月份头部
     month = doc["tree"][3]["children"][0]
@@ -184,6 +216,43 @@ def test_ensure_session_facts_creates_environment_node(tmp_path, manager):
     assert doc["stats"]["environment_node_count"] == 2
 
 
+def test_incremental_env_nodes_carry_routable_environment_id(tmp_path, manager):
+    """增量挂载写**可路由的原始环境标识**，不是占位空串。
+
+    前端从这些节点「发起新会话」/开终端时要按 environment_id 路由到子端；增量早期只
+    写空占位，那些节点就只能退化成环境键（host:port），前端映射不上。
+    """
+    (tmp_path.parent / "remote_envs.json").write_text(
+        json.dumps({"envs": [{"id": "http://10.0.0.1:8080", "name": "gpu"}]}), "utf-8")
+    _write_tree(tmp_path, _v7_tree())
+    _write_conversation(tmp_path, "s9", workspace="/home/dev/app",
+                       remote_env="http://10.0.0.1:8080")
+
+    assert manager.ensure_session_facts("s9") is True
+    doc = _read_tree(tmp_path)
+    env_node = next(c for c in doc["tree"][1]["children"]
+                    if c.get("environment") == "10.0.0.1:8080")
+    assert env_node["environment_id"] == "http://10.0.0.1:8080"
+    # 目录节点同样带上：前端从任一节点发起都能路由
+    assert env_node["children"][0]["environment_id"] == "http://10.0.0.1:8080"
+    # 幂等：补齐过就不再改树
+    assert manager.ensure_session_facts("s9") is False
+
+
+def test_incremental_unregistered_environment_keeps_empty_placeholder(tmp_path, manager):
+    """已注销环境：登记表里没有 → 保持空占位，不伪造一个连不上的路由标识。"""
+    _write_tree(tmp_path, _v7_tree())
+    _write_conversation(tmp_path, "s9", workspace="/home/dev/app",
+                       remote_env="http://10.0.0.9:7988")
+
+    assert manager.ensure_session_facts("s9") is True
+    doc = _read_tree(tmp_path)
+    env_node = next(c for c in doc["tree"][1]["children"]
+                    if c.get("environment") == "10.0.0.9:7988")
+    assert env_node["environment_id"] == ""
+    assert env_node["children"][0]["environment_id"] == ""
+
+
 def test_attach_moves_session_from_unclassified_to_mirror(tmp_path, manager):
     tree = _v7_tree()
     # s2 已经在工作区目录的"未分类"里，但还没有主题分类
@@ -191,22 +260,26 @@ def test_attach_moves_session_from_unclassified_to_mirror(tmp_path, manager):
     ws_node["children"].append(
         {"id": 2, "name": "未分类", "type": "category",
          "session_count": 1, "children": ["s2"], "stats": {}})
+    pad = _pad_leaves(tree)   # 撑过合并门槛：目录节点保留分类副本，才看得见镜像迁移
     _write_tree(tmp_path, tree)
-    _write_conversation(tmp_path, "s2")
+    # 会话事实与树里的 placement 一致（都在 /cc/agents）——这里测分类镜像搬迁，
+    # 不是换目录；换目录由 test_workspace_change_relocates_sid 覆盖。
+    _write_conversation(tmp_path, "s2", workspace="/cc/agents")
 
     assert manager.attach_session_to_category("s2", "1/2/1") is True
     doc = _read_tree(tmp_path)
 
-    # 主题树：正常挂载；随后 2 个会话低于门槛(5*log2)，网络与终端并入运行时
-    assert _leaf_ids(doc, "s2") == [["1", "2"]]
-    # 工作区副本：从"未分类"迁移到镜像路径、空"未分类"被剪除，同样被合并
-    assert _ws_copy_leaf_ids(doc, "s2") == [["1", "2"]]
+    # 主题树：语料在门槛之上 → 深链保持，挂进原末级分类（网络与终端）
+    assert _leaf_ids(doc, "s2") == [["1", "2", "1"]]
+    # 工作区副本：从"未分类"迁移到镜像路径，被搬空的"未分类"随即剪除
+    assert _ws_copy_leaf_ids(doc, "s2") == [["1", "2", "1"]]
     ws_node = doc["tree"][1]["children"][0]["children"][0]
     assert [c["name"] for c in ws_node["children"] if isinstance(c, dict)] == ["运行时"]
-    # 统计
-    assert doc["stats"]["membership_edge_count"] == 2
-    assert doc["stats"]["attached_conversation_count"] == 2
-    assert doc["tree"][1]["session_count"] == 2
+    # 统计：镜像只搬 sid，成员总数不重复计
+    assert doc["stats"]["membership_edge_count"] == len(pad) + 2
+    assert doc["stats"]["attached_conversation_count"] == len(pad) + 2
+    assert doc["tree"][1]["session_count"] == len(pad) + 2
+    assert _all_sids(doc["tree"][1]) == set(pad) | {"s1", "s2"}
 
 
 def test_attach_backfills_facts_when_session_missing(tmp_path, manager):
@@ -217,8 +290,9 @@ def test_attach_backfills_facts_when_session_missing(tmp_path, manager):
     doc = _read_tree(tmp_path)
     # 合并语义：小链收拢到"运行时"，主题 1/2、CosyVoice 目录副本 2/2
     assert _leaf_ids(doc, "s3") == [["1", "2"]]
-    # 事实根同时补齐：工作区副本镜像路径 + 月份历史
-    assert _ws_copy_leaf_ids(doc, "s3") == [["2", "2"]]
+    # 事实根补齐：s3 的目录里只有它自己 → v10 小 workspace 直挂 sid（无分类副本）
+    hit = _find(doc["tree"][1], lambda n: n.get("workspace") == "/cc/CosyVoice")
+    assert hit is not None and hit[0]["children"] == ["s3"]
     month = doc["tree"][3]["children"][0]
     assert "s3" in month["children"]
 
@@ -231,7 +305,59 @@ def test_on_session_created_plugs_into_fact_roots(tmp_path, manager):
     doc = _read_tree(tmp_path)
     month = doc["tree"][3]["children"][0]
     assert "s4" in month["children"]
-    assert _ws_copy_leaf_ids(doc, "s4")
+    hit = _find(doc["tree"][1], lambda n: n.get("workspace") == "/cc/CosyVoice")
+    assert hit is not None and "s4" in _all_sids(hit[0])
+
+
+def test_removal_shrinks_workspace_node_to_flat_children(tmp_path, manager):
+    """删除变小：目录节点从分类副本收敛回直挂 sid，不丢成员、不 str/dict 混用。
+
+    起步语料撑在门槛之上（分类副本形态），删掉足够多会话后门槛随之下降，
+    remove_session_from_tree 必须顺带做同一套收敛（与构建期同一阈值语义）。
+    """
+    tree = _v7_tree()
+    pad = _pad_leaves(tree)      # 41 条填充：主题根与工作区副本都在门槛之上
+    _write_tree(tmp_path, tree)
+
+    ws_node = tree["tree"][1]["children"][0]["children"][0]
+    assert all(isinstance(k, dict) for k in ws_node["children"])  # 起步形态
+
+    for sid in pad[:21]:
+        assert manager.remove_session_from_tree(sid) is True
+
+    doc = _read_tree(tmp_path)
+    node = doc["tree"][1]["children"][0]["children"][0]
+    assert all(isinstance(k, str) for k in node["children"])      # 已彻底扁平
+    assert set(node["children"]) == set(pad[21:]) | {"s1"}
+    assert node["session_count"] == len(pad[21:]) + 1
+    # 主题侧同样收敛，且两侧成员一致（没有 sid 在收敛中掉出来）
+    assert _all_sids(doc["tree"][1]) == set(pad[21:]) | {"s1"}
+
+
+def test_workspace_change_relocates_sid_to_facts_node(tmp_path, manager):
+    """会话换 workspace：sid 必须从旧目录节点搬进事实目录，不能两边都留。
+
+    只补挂不摘旧会让同一 sid 挂在两个 workspace 下 —— 目录成员数虚增、两份工作区
+    聚合文档互相串会话、删除时只摘掉一份。旧树里的空 workspace / 未规范化路径同理
+    按真源重归并（这里的 v7 旧节点没有 workspace_key，也必须被搬走）。
+    """
+    tree = _v7_tree()
+    pad = _pad_leaves(tree)     # 大目录：留在合并门槛之上，能看到旧副本里的 s1
+    _write_tree(tmp_path, tree)
+    # 事实变成 /cc/agents-v2/（带尾分隔符，规范化后应命中同一个新节点）
+    _write_conversation(tmp_path, "s1", workspace="/cc/agents-v2/")
+
+    assert manager.ensure_session_facts("s1") is True
+    doc = _read_tree(tmp_path)
+
+    old = _find(doc["tree"][1], lambda n: str(n.get("workspace") or "") == "/cc/agents")
+    new = _find(doc["tree"][1], lambda n: n.get("workspace") == "/cc/agents-v2")
+    assert new is not None, "未按事实新建/归并目录节点"
+    assert "s1" in _all_sids(new[0])
+    assert old is None or "s1" not in _all_sids(old[0]), "旧目录节点仍挂着 s1"
+    # 不丢 sid：工作区根仍覆盖全部成员，且每个只出现一次
+    assert _all_sids(doc["tree"][1]) == set(pad) | {"s1"}
+    assert doc["tree"][1]["session_count"] == len(pad) + 1
 
 
 def test_ensure_session_facts_without_tree_is_noop(tmp_path, manager):
@@ -367,10 +493,13 @@ def test_classify_missing_then_refresh_facts_mirrors_copy(tmp_path):
 
     from runtime.category_tree_builder import load_sessions
     doc = refresh_facts(doc, load_sessions(tmp_path), [])
-    # refresh_facts 一并归一化：保留的主题子树与副本都执行分类合并
+    # refresh_facts 一并归一化：保留的主题子树按门槛合并，但不重跑 LLM 分类
     assert _leaf_ids(doc, "s2") == [["1", "2"]]
-    # 工作区副本重新按主题树筛选：出现在镜像叶子而不是"未分类"
-    assert _ws_copy_leaf_ids(doc, "s2") == [["1", "2"]]
+    # v10：目录成员只剩 s2（s1 无会话文件已被剪掉）→ 小 workspace 直挂 sid
+    hit = _find(doc["tree"][1], lambda n: n.get("workspace") == "/cc/CosyVoice")
+    assert hit is not None
+    assert hit[0]["children"] == ["s2"]
+    assert _ws_copy_leaf_ids(doc, "s2") == [[str(hit[0]["id"])]]
 
 
 def test_classify_missing_unknown_path_counts_failed(tmp_path):

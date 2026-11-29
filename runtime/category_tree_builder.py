@@ -87,7 +87,23 @@ def dynamic_max_leaf(session_count: int) -> int:
 #   v7 移除"最近会话"根：前端把五根折叠成一行模式图标，最近会话直接用会话
 #   列表 API 的整体列表（不再有 20 条上限的树根）；森林只剩 主题/工作区/
 #   终端/会话历史 四根。
-TREE_VERSION = 9
+#   v9 标签根（labels/label）。
+#   v10 工作区事实强化（森林结构不变）：
+#       * 本机空 workspace 会话按**启动权威默认 workspace** 归并（见
+#         runtime.common.get_default_workspace），不再落"未指定工作区"；
+#         远程空 workspace **不套用**本机默认；
+#       * workspace 目录节点带 environment/environment_id/workspace_key
+#         （规范化 environment+workspace 复合键 = 聚合身份，两个环境同路径
+#         不串文档/成员）；
+#       * 小 workspace（含"未指定工作区"）按全局动态阈值**彻底扁平**：children
+#         直接是去重会话 id 列表；大 workspace 才保留主题分类副本；
+#       * 版本升级只做 facts 迁移（refresh_facts），v5+ 不重跑聚类/LLM。
+TREE_VERSION = 10
+# 版本迁移门槛（v10 需求）：**升级只刷新事实根**，主题分类树与用户自建终端链原样保留，
+# 不因版本升级触发 LLM 重建。可从旧文档无损迁移的最低版本：
+#   v5+ 已经带 workspace 根（v5: children 为会话 id 列表），v9 起带标签根；
+#   v1-v4 缺 workspace/标签/历史根 → 仍走**原本的重建路径**（不是所有旧版本都只刷 facts）。
+FACTS_MIGRATION_MIN_VERSION = 5
 CATEGORY_ROOT_NAME = "主题"
 WORKSPACE_ROOT_NAME = "工作区"
 TERMINAL_ROOT_NAME = "本地终端"
@@ -149,6 +165,71 @@ def environment_display_name(key: str) -> str:
     return LOCAL_ENVIRONMENT_NAME if key == LOCAL_ENVIRONMENT_KEY else key
 
 
+# ---------------------------------------------------------------------------
+# workspace 事实（默认值、复合键、增量/构建共用同一解析）
+# ---------------------------------------------------------------------------
+
+# 复合键分隔符：``||`` 不会出现在规范化后的环境键里（环境键不含连续竖线），
+# 也不影响路径原风格（``_normalize_workspace`` 不改动 ``|``）。
+WORKSPACE_KEY_SEP = "||"
+
+
+def default_local_workspace() -> str:
+    """本机默认 workspace（与启动权威一致），已按 workspace 分组规则归一化。
+
+    解析交给 :func:`runtime.common.get_default_workspace`：显式覆盖
+    （``--default-workspace`` / ``AGENTS_SESSION_WORKSPACE``）→ ``AGENTS_WORKSPACE``
+    （存在且为目录）→ 进程 cwd（app.py 启动时已 chdir 到权威 workspace）。
+    **不猜路径**：无法确定时返回 ""，调用方落到"未指定工作区"桶。
+    """
+    from runtime.common import get_default_workspace
+
+    return _normalize_workspace(get_default_workspace())
+
+
+def workspace_key(environment, workspace) -> str:
+    """规范化 environment + workspace 的**复合身份键**（聚合文档/成员的寻址键）。
+
+    两个不同环境下同名路径（``10.0.0.9:7988||/srv/app`` 与 ``local||/srv/app``）
+    必然得到不同键 —— 聚合文档、成员列表都不会串。
+    """
+    return (f"{normalize_environment(environment)}{WORKSPACE_KEY_SEP}"
+            f"{_normalize_workspace(workspace or '')}")
+
+
+def session_workspace_fact(workspace, remote_env: str = "",
+                           journal_workspace: str = "",
+                           default_workspace=None) -> tuple[str, str]:
+    """会话 workspace 事实：``(归一化路径, 来源标记)``。
+
+    优先级（**构建与增量维护必须走同一个函数**，否则旧空 workspace 会话在
+    两条路径下归并结果不一致）：
+
+      1. ``meta.workspace``（会话自己记录的执行 workspace）；
+      2. 最近一次文件 journal 的 workspace（file_journals manifest）；
+      3. 本机环境：进程默认 workspace（启动权威，见 :func:`default_local_workspace`）
+         —— 旧的空 workspace 本机会话由此重归并到真实执行目录；
+      4. 远程环境空 workspace：**不套用本机默认** → ""（"未指定工作区"桶）。
+
+    ``default_workspace=None`` 表示按进程规则解析；传空串表示禁用默认（罕见
+    情形下调用方明确不猜路径）。
+    """
+    ws = _normalize_workspace(workspace or "")
+    if ws:
+        return ws, "meta"
+    env_key = normalize_environment(remote_env)
+    ws = _normalize_workspace(journal_workspace or "")
+    if ws:
+        return ws, "journal"
+    if env_key != LOCAL_ENVIRONMENT_KEY:
+        return "", ""
+    if default_workspace is None:
+        ws = default_local_workspace()
+    else:
+        ws = _normalize_workspace(str(default_workspace))
+    return (ws, "process_default") if ws else ("", "")
+
+
 def load_remote_envs(chats_dir) -> list[dict]:
     """读取本环境登记的远程执行环境（remote_envs.json）。
 
@@ -173,6 +254,24 @@ def load_remote_envs(chats_dir) -> list[dict]:
             if isinstance(e, dict) and str(e.get("id") or "").strip()
         ]
     return []
+
+
+def environment_id_for_key(chats_dir, environment) -> str:
+    """规范化环境键 → 登记表（remote_envs.json）里的原始环境标识（URL/隧道 id）。
+
+    增量挂载**只查登记表**，不扫会话 meta：meta 里出现过的 remote_env 可能属于已注销
+    的环境，那种历史值不能当前端的路由标识（前端拿它连不上子端）。本地环境返回 ""；
+    登记表里没有这一项时也返回 ""，节点保持占位空串，由 :func:`workspace_store.
+    workspace_target` 判定「环境失效」并明确报错，不静默降级为本地。
+    """
+    env_key = normalize_environment(environment)
+    if env_key == LOCAL_ENVIRONMENT_KEY:
+        return ""
+    for rec in load_remote_envs(chats_dir):
+        raw = str(rec.get("id") or "").strip()
+        if raw and normalize_environment(raw) == env_key:
+            return raw
+    return ""
 
 
 def month_key(created_at) -> str:
@@ -253,7 +352,11 @@ def start_build(chats_dir: str, llm=None) -> bool:
 
     def _run() -> None:
         try:
-            doc = build_chats_dir(chats_dir, llm=llm)
+            # 版本升级优先走**事实根迁移**（保住主题分类与用户自建终端链，
+            # 不重新聚类、不再花 LLM 命名）；不可迁移才完整重建。
+            doc = migrate_document(chats_dir)
+            if doc is None:
+                doc = build_chats_dir(chats_dir, llm=llm)
             if doc is None:
                 _STATE["last_error"] = None  # 会话不足，跳过
                 return
@@ -523,8 +626,12 @@ def _load_file_journal(session_dir: Path, fallback_workspace: str = "") -> tuple
     return paths, journal_ws
 
 
-def load_sessions(chats_dir: Path) -> list[dict]:
+def load_sessions(chats_dir: Path, default_workspace=None) -> list[dict]:
     """扫描 chats_dir 下所有会话（一层目录），提取 user/assistant 正文。
+
+    ``default_workspace``：本机空 workspace 会话的兜底归属；缺省（None）按启动
+    权威规则解析（:func:`default_local_workspace`），CLI ``--default-workspace``
+    与测试用它显式控制；传空串表示禁用默认（落到"未指定工作区"）。
 
    返回按会话 ID（即时间顺序）排序的列表，每项含：
       sid/title/doc（聚类用加权文本）/user_first（首条用户消息，命名抽样用）/
@@ -535,6 +642,8 @@ def load_sessions(chats_dir: Path) -> list[dict]:
     assistant 正文（截断，避免冗长回复淹没主题）。
     """
     index: dict = {}
+    # 允许 str 入参（start_build / migrate_document 传的是路径字符串）
+    chats_dir = Path(chats_dir)
     index_path = chats_dir / "index.json"
     if index_path.is_file():
         try:
@@ -585,17 +694,20 @@ def load_sessions(chats_dir: Path) -> list[dict]:
         title = str((index.get(sid) or {}).get("title") or "")
         user_first = (user_parts[0][:200] if user_parts else "")
         files, journal_ws = _load_file_journal(path.parent)
-        # workspace 因子：meta workspace 优先，缺失时回退 file_journals 最常见的
-        workspace = _normalize_workspace(meta.get("workspace")) or journal_ws
         entry = index.get(sid) or {}
-        # 事实字段：创建时间（会话历史按月分组）、最近活动时间（最近会话
-        # 排序，与会话列表 last_inference_at 同序）、执行环境（工作区分层）。
-        created_at = str(meta.get("created_at") or entry.get("created_at") or "")
-        last_activity = str(entry.get("last_inference_at") or meta.get("updated_at") or "")
+        # workspace 因子：**meta workspace → file_journals → 本机进程默认**（远程空
+        # workspace 不套用本机默认）。与运行时增量维护共用 session_workspace_fact，
+        # 保证构建与增量的归一化结果一致（旧空 workspace 会话能重归并到真实目录）。
         environment = normalize_environment(meta.get("remote_env"))
         # 原始环境标识（URL/隧道 id，未去协议头）：终端节点用它做路由，
         # 与前端 remoteEnvs / terminals-mux 的 env_id 完全一致。
         environment_id = str(meta.get("remote_env") or "").strip()
+        workspace, workspace_source = session_workspace_fact(
+            meta.get("workspace"), environment_id, journal_ws, default_workspace)
+        # 事实字段：创建时间（会话历史按月分组）、最近活动时间（最近会话
+        # 排序，与会话列表 last_inference_at 同序）、执行环境（工作区分层）。
+        created_at = str(meta.get("created_at") or entry.get("created_at") or "")
+        last_activity = str(entry.get("last_inference_at") or meta.get("updated_at") or "")
         doc = (
             (workspace + "\n") * _WORKSPACE_WEIGHT
             + (" ".join(files) + "\n") * _FILE_WEIGHT
@@ -605,7 +717,7 @@ def load_sessions(chats_dir: Path) -> list[dict]:
         )
         rows.append({
             "sid": sid, "title": title, "doc": doc, "user_first": user_first,
-            "workspace": workspace, "files": files,
+            "workspace": workspace, "workspace_source": workspace_source, "files": files,
             "created_at": created_at, "last_activity": last_activity,
             "environment": environment, "environment_id": environment_id,
             "labels": [str(x).strip() for x in (entry.get("labels") or [])
@@ -1268,47 +1380,177 @@ def collapse_small_category_subtrees(nodes: list, threshold: int) -> bool:
     return changed
 
 
+def _bare_category(sids: list, base_id: int = 0) -> dict:
+    """裸会话 id 的兜底"未分类"分类节点（构建与增量收敛共用同一形状）。"""
+    ordered = list(dict.fromkeys(str(s) for s in sids if str(s)))
+    return {
+        "id": int(base_id or 0) + 1,
+        "name": UNKNOWN_CATEGORY_NAME,
+        "type": TYPE_CATEGORY,
+        "session_count": len(ordered),
+        "children": ordered,
+        "stats": {},
+    }
+
+
 def workspace_category_children(category_roots: list, sids: list,
                                 max_leaf: int | None = None) -> list:
-    """主题树 + 单个工作区的会话集 → 挂在工作区目录下的分类副本。
+    """主题树 + 单个工作区的会话集 → 挂在工作区目录下的子节点列表。
+
+    **小 workspace 彻底扁平**（v10）：去重后的会话数 <= ``max_leaf``（默认
+    dynamic_max_leaf，即 5*log2 全局阈值）时，children 直接就是去重会话 id
+    列表 —— 不再穿透主题树的分类层级（"未指定工作区"同样适用）。
+    超过阈值才挂主题分类的按工作区筛选副本；全都不在主题树里时保留
+    "未分类"子节点。
 
     未出现在主题树中的会话（上次刷新之后新建/挂载的）兜底进"未分类"节点，
     保证工作区目录下的会话总数与工作区 session_count 一致、不丢会话。
-    副本按原层级拷贝后紧跟分类合并：单个工作区里往往只剩少量会话，子树会话
-    数不超过 max_leaf（默认 dynamic_max_leaf，即 5*log2 门槛）的收拢到最高
-    可容纳节点，避免为几个会话穿透整棵主题深度。"""
-    allowed = {str(s) for s in sids}
-    copied = copy_category_subtree_for_sessions(category_roots, allowed)
-    missing = [str(s) for s in sids if str(s) not in _copied_category_sids(copied)]
+    副本按原层级拷贝后紧跟分类合并：子树会话数不超过 max_leaf 的分类收拢到
+    最高可容纳节点，避免为几个会话穿透整棵主题深度。
+    """
+    ordered = list(dict.fromkeys(str(s) for s in sids if str(s)))
+    if not ordered:
+        return []
+    if max_leaf and len(ordered) <= int(max_leaf):
+        return ordered          # 彻底扁平：只挂 sid，不混用分类节点
+    allowed = set(ordered)
+    copied = copy_category_subtree_for_sessions(category_roots or [], allowed)
+    missing = [s for s in ordered if s not in _copied_category_sids(copied)]
+    bare = [c for c in copied if not isinstance(c, dict) and str(c)]
+    if bare:
+        # 混合 children 兜底（旧文档/外部编辑）：裸会话收进"未分类"，
+        # 保证工作区目录下要么全是 sid、要么全是分类副本。
+        copied = [c for c in copied if isinstance(c, dict)]
+        missing = list(dict.fromkeys(bare + missing))
     if missing:
         top_ids = [int(n.get("id") or 0) for n in copied if isinstance(n, dict)]
-        copied.append({
-            "id": (max(top_ids) + 1) if top_ids else 1,
-            "name": UNKNOWN_CATEGORY_NAME,
-            "type": TYPE_CATEGORY,
-            "session_count": len(missing),
-            "children": missing,
-            "stats": {},
-        })
+        copied.append(_bare_category(missing,
+                                     max(top_ids) if top_ids else 0))
     if max_leaf:
         collapse_small_category_subtrees(copied, int(max_leaf))
     return copied
 
 
+def workspace_subtree_sids(node: dict) -> list:
+    """工作区目录节点子树内的会话 id（去重、按文档序）；容忍混合 children。"""
+    out: list = []
+
+    def walk(n: dict) -> None:
+        for k in n.get("children") or []:
+            if isinstance(k, dict):
+                walk(k)
+            elif isinstance(k, str) and k and k not in out:
+                out.append(k)
+
+    walk(node)
+    return out
+
+
+def normalize_workspace_node(node: dict, max_leaf: int | None) -> bool:
+    """单个 workspace 目录节点的收敛不变量（**构建与增量维护同一规则**）。
+
+    * 子树会话数 <= ``max_leaf`` → children 全为去重 sid（彻底扁平）；
+    * 超过阈值 → children 全为分类副本（裸 sid 包进"未分类"，小分类子树收拢）；
+    * 任何情况下都不出现 str 与 dict 混用，且不丢会话；空节点原样交给上层剪枝。
+
+    删除变小 / 新增变大 / 分类搬移 / 镜像分类后都调用它，使树回到同一形状。
+    返回是否发生结构变化。
+    """
+    sids = workspace_subtree_sids(node)
+    if not sids:
+        return False
+    kids = node.get("children") or []
+    threshold = int(max_leaf) if max_leaf else 0
+    changed = False
+    if threshold and len(sids) <= threshold:
+        if kids != sids:
+            node["children"] = sids
+            changed = True
+    else:
+        dicts = [k for k in kids if isinstance(k, dict)]
+        bare = [k for k in kids if not isinstance(k, dict)]
+        if not dicts:
+            # 纯 sid：整体包进"未分类"，大 workspace 也需要纯分类子树
+            wrapped = [_bare_category(sids, 0)]
+            if wrapped != kids:
+                node["children"] = wrapped
+                kids = wrapped
+                changed = True
+        elif bare:
+            # 混合（旧文档 / 外部编辑）：保留已有分类副本，只把裸 sid 收进
+            # "未分类" —— 既不 str/dict 混用，也不丢掉已命名的分类结构。
+            base = max([int(d.get("id") or 0) for d in dicts], default=0)
+            wrapped = dicts + [_bare_category(bare, base)]
+            node["children"] = wrapped
+            kids = wrapped
+            changed = True
+        else:
+            pruned = [d for d in dicts if workspace_subtree_sids(d)]
+            if len(pruned) != len(dicts):
+                node["children"] = pruned
+                kids = pruned
+                changed = True
+            if collapse_small_category_subtrees(kids, threshold):
+                changed = True
+    if int(node.get("session_count") or 0) != len(sids):
+        node["session_count"] = len(sids)
+        changed = True
+    return changed
+
+
+def normalize_workspace_root(root: dict, max_leaf: int | None) -> bool:
+    """工作区根（含环境层或直挂 workspace 目录节点）下所有目录节点收敛。"""
+    if not isinstance(root, dict):
+        return False
+    changed = False
+
+    def visit(children: list) -> None:
+        nonlocal changed
+        for node in children:
+            if not isinstance(node, dict):
+                continue
+            kind = node_type(node)
+            if kind == TYPE_ENVIRONMENT:
+                visit(node.get("children") or [])
+            elif kind == TYPE_WORKSPACE and "workspace" in node:
+                if normalize_workspace_node(node, max_leaf):
+                    changed = True
+
+    visit(root.get("children") or [])
+    return changed
+
+
 def _workspace_nodes(rows: list[dict], start_id: int = 1,
                      category_roots: list | None = None,
-                     max_leaf: int | None = None) -> list[dict]:
+                     max_leaf: int | None = None,
+                     environment: str | None = None) -> list[dict]:
     """一组会话 → workspace 目录节点（按会话数降序；未指定的排最后）。
 
-    category_roots 提供时，目录节点下挂主题分类树的按工作区筛选副本
-    （空分类剪除）；缺省时保持 v5 形态——children 直接是会话 id。"""
+    小 workspace 直接挂去重会话 id（workspace_category_children 判定）；大
+    workspace 挂主题分类树的按工作区筛选副本（空分类剪除）。
+
+    每个节点带 ``environment``（规范化环境键）、``environment_id``（原始
+    remote_env，路由用）与 ``workspace_key``（规范化 environment+workspace
+    复合身份键）：同一路径在两个环境下是两个节点、两份聚合文档。
+
+    ``max_leaf`` 缺省（None）时按本组会话数套用全局动态阈值。
+    """
     groups: dict = {}
     for r in rows:
-        groups.setdefault(str(r.get("workspace") or ""), []).append(str(r["sid"]))
+        # 与构建路径同一套规范化：增量维护传入原始 meta.remote_env / 未规范化路径
+        # 时，也必须落到同一个 workspace 节点（否则旧会话重归并结果不一致）。
+        ws = _normalize_workspace(r.get("workspace") or "")
+        groups.setdefault(ws, []).append(str(r["sid"]))
     ordered = sorted((ws for ws in groups if ws), key=lambda ws: (-len(groups[ws]), ws))
     if "" in groups:
         ordered.append("")
+    if max_leaf is None:
+        max_leaf = dynamic_max_leaf(len({str(r["sid"]) for r in rows}))
 
+    env_key = (normalize_environment(environment) if environment is not None
+               else LOCAL_ENVIRONMENT_KEY)
+    env_ids = [str(r.get("environment_id") or "").strip() for r in rows]
+    env_id = next((e for e in env_ids if e), "")
     used: set = set()
     nodes: list = []
     for offset, ws in enumerate(ordered):
@@ -1321,6 +1563,9 @@ def _workspace_nodes(rows: list[dict], start_id: int = 1,
             "name": name,
             "type": TYPE_WORKSPACE,
             "workspace": ws,
+            "environment": env_key,
+            "environment_id": env_id if env_key != LOCAL_ENVIRONMENT_KEY else "",
+            "workspace_key": f"{env_key}{WORKSPACE_KEY_SEP}{ws}",
             "session_count": len(sids),
             "children": children,
             "stats": {},
@@ -1342,7 +1587,16 @@ def build_workspace_root(rows: list[dict],
     """
     env_groups: dict = {}
     for r in rows:
-        env_groups.setdefault(str(r.get("environment") or LOCAL_ENVIRONMENT_KEY), []).append(r)
+        # 规范化环境键（""/"local"/LOCAL/URL 同源归一）：增量维护传原始
+        # meta.remote_env 时也落在同一环境层，复合身份才稳定。
+        env_key = normalize_environment(
+            r.get("environment") or r.get("remote_env"))
+        env_groups.setdefault(env_key, []).append(r)
+    # 全局阈值：按整个工作区根的会话数解析，不能让多环境场景下每个环境各自
+    # 用"本环境会话数"判定大小（同一 workspace 在两个环境下会变扁平/变深不一致）。
+    if max_leaf is None:
+        max_leaf = dynamic_max_leaf(
+            len({str(r["sid"]) for r in rows}))
 
     def env_count(env_rows: list[dict]) -> int:
         return len({str(r["sid"]) for r in env_rows})
@@ -1351,7 +1605,9 @@ def build_workspace_root(rows: list[dict],
     if len(env_groups) <= 1:
         children = _workspace_nodes(next(iter(env_groups.values()), []),
                                     category_roots=category_roots,
-                                    max_leaf=max_leaf)
+                                    max_leaf=max_leaf,
+                                    environment=next(iter(env_groups),
+                                                     LOCAL_ENVIRONMENT_KEY))
         workspace_leaf_count = len(children)
     else:
         ordered_envs = sorted(
@@ -1361,22 +1617,35 @@ def build_workspace_root(rows: list[dict],
         workspace_leaf_count = 0
         for offset, (env_key, env_rows) in enumerate(ordered_envs, 1):
             workspace_nodes = _workspace_nodes(env_rows, category_roots=category_roots,
-                                                  max_leaf=max_leaf)
+                                                  max_leaf=max_leaf,
+                                                  environment=env_key)
             workspace_leaf_count += len(workspace_nodes)
+            env_ids = [str(r.get("environment_id") or "").strip() for r in env_rows]
             children.append({
                 "id": offset,
                 "name": environment_display_name(env_key),
                 "type": TYPE_ENVIRONMENT,
                 "environment": env_key,
+                # 原始环境标识（URL/隧道 id）：前端据此把新会话路由到该远端实例
+                "environment_id": (next((e for e in env_ids if e), "")
+                                   if env_key != LOCAL_ENVIRONMENT_KEY else ""),
                 "session_count": env_count(env_rows),
                 "children": workspace_nodes,
                 "stats": {},
             })
+    # 默认 workspace 的复合键：空 workspace 的本地会话按这条路径归并（load_sessions
+    # 标记 workspace_source=process_default），前端做同样的即时挂载时读这个权威值，
+    # 而不是自己猜默认目录。行里没有该标记时退回进程级默认（同一解析口径）。
+    default_ws = next((str(r.get("workspace") or "") for r in rows
+                       if str(r.get("workspace_source") or "") == "process_default"),
+                      None) or default_local_workspace()
     return {
         "id": 2,
         "name": WORKSPACE_ROOT_NAME,
         "type": TYPE_WORKSPACE,
         "session_count": len({str(r["sid"]) for r in rows}),
+        "default_workspace_key": (f"{LOCAL_ENVIRONMENT_KEY}{WORKSPACE_KEY_SEP}{default_ws}"
+                                  if default_ws else ""),
         "children": children,
         "stats": {
             "workspace_count": workspace_leaf_count,
@@ -2418,14 +2687,17 @@ def refresh_facts(doc: dict, rows: list[dict], remote_envs: list[dict] | None = 
     doc["tree"] = [category_root, workspace_root, labels_root,
                    terminal_root, history_root]
     doc.setdefault("schema", {})["forest_note"] = (
-        "v9 forest roots: 1=" + CATEGORY_ROOT_NAME + " (clustering categories, type=category, "
+        "v10 forest roots: 1=" + CATEGORY_ROOT_NAME + " (clustering categories, type=category, "
         "single-membership: each session under exactly one terminal category), "
         "2=" + WORKSPACE_ROOT_NAME + " (type=workspace; optional " + TYPE_ENVIRONMENT
         + " layer from meta.remote_env collapsed when only the local environment exists; each workspace "
-        "directory node hosts a filtered copy of the category tree restricted to that workspace's "
-        "sessions, empty categories pruned, unmounted sessions fall back to a " + UNKNOWN_CATEGORY_NAME
-        + " node; category subtrees holding at most max_leaf sessions (dynamic 5*log2 threshold) are "
-        "collapsed onto their topmost category so small workspaces stay shallow), "
+        "directory node carries environment/environment_id plus workspace_key = normalized "
+        "environment + '||' + workspace, so the same path under two environments stays two distinct "
+        "nodes/documents; small workspaces (session count <= max_leaf, dynamic 5*log2, including "
+        + UNKNOWN_WORKSPACE_NAME + ") attach the deduplicated session ids directly instead of "
+        "mirroring the topic hierarchy, large ones host a filtered copy of the category tree with "
+        "empty categories pruned and unmounted sessions falling back to a " + UNKNOWN_CATEGORY_NAME
+        + " node; a node never mixes bare session ids and category copies), "
         "6=" + LABELS_ROOT_NAME + " (type=labels with " + TYPE_LABEL + " leaves; a session carries "
         "any number of labels via its index.json ``labels`` list), "
         "3=" + TERMINAL_ROOT_NAME + "/" + TERMINAL_MULTI_ROOT_NAME + " (action node, type=terminal; "
@@ -2453,6 +2725,58 @@ def refresh_facts(doc: dict, rows: list[dict], remote_envs: list[dict] | None = 
     stats.pop("recent_limit", None)
     stats.setdefault("max_leaf_size", dynamic_max_leaf(len(live_sids)))
     return doc
+
+
+def _document_version(doc) -> int:
+    try:
+        return int((doc or {}).get("version") or 1)
+    except (TypeError, ValueError):
+        return 1
+
+
+def document_is_migratable(doc) -> bool:
+    """旧 tree.json 能否只做**事实根迁移**（而不是重新聚类 + LLM 命名）。
+
+    * 版本必须落在 ``[FACTS_MIGRATION_MIN_VERSION, TREE_VERSION)``：v1-v4 没有
+      workspace/标签/历史根，且是"多分类挂载"的旧语义 —— 那些版本**仍按原本的
+      重建路径**处理，不能对所有旧版本无条件只刷 facts；
+    * 必须已有主题（category）根：主题分类与用户自建终端链随后原样保留。
+    """
+    if not isinstance(doc, dict):
+        return False
+    version = _document_version(doc)
+    if not FACTS_MIGRATION_MIN_VERSION <= version < TREE_VERSION:
+        return False
+    return any(isinstance(r, dict) and node_type(r) == TYPE_CATEGORY
+               for r in doc.get("tree") or [])
+
+
+def migrate_document(chats_dir, rows: list[dict] | None = None,
+                     remote_envs: list[dict] | None = None) -> dict | None:
+    """磁盘上的旧版本 tree.json → 当前版本：**只刷新事实根**。
+
+    主题分类树（含全部 LLM 命名）与用户自建 terminal_layer 链原样保留；
+    工作区/终端/会话历史（以及标签根）按事实重建。返回迁移后的文档；
+    无文档、不可迁移或主题树违反单分类语义时返回 ``None``，调用方据此
+    回退到完整重建（:func:`build_chats_dir`）。
+    """
+    tree_path = Path(chats_dir) / "tree.json"
+    try:
+        with open(tree_path, "r", encoding="utf-8") as fh:
+            doc = json.load(fh)
+    except (FileNotFoundError, json.JSONDecodeError, OSError):
+        return None
+    if not document_is_migratable(doc):
+        return None
+    if rows is None:
+        rows = load_sessions(chats_dir)
+    if remote_envs is None:
+        remote_envs = load_remote_envs(chats_dir)
+    try:
+        return refresh_facts(doc, rows, remote_envs)
+    except ValueError as exc:
+        logger.info("事实根迁移不适用，回退完整重建: %s", exc)
+        return None
 
 
 def _category_leaf_entries(category_root: dict) -> list:
@@ -2716,6 +3040,9 @@ def main(argv=None) -> int:
     ap.add_argument("--classify-missing", action="store_true",
                     help="为未挂载任何末级分类的会话调用 SUMMARY LLM 选择既有分类"
                          "（配合 --llm；缺生成标题的会话顺带补标题），随后刷新事实根")
+    ap.add_argument("--default-workspace", default=None,
+                    help="本机空 workspace 会话的归属目录；缺省按启动权威规则解析"
+                         "（AGENTS_WORKSPACE → 进程 cwd），不猜路径")
     args = ap.parse_args(argv)
 
     chats_dir = Path(args.chats_dir)
@@ -2723,6 +3050,12 @@ def main(argv=None) -> int:
         print(f"chats dir not found: {chats_dir}", file=sys.stderr)
         return 2
     output = Path(args.output) if args.output else chats_dir / "tree.json"
+
+    if args.default_workspace is not None:
+        # 显式覆盖进程默认（与运行时同一入口），使离线构建/迁移/测试完全可控。
+        from runtime.common import set_default_workspace
+        set_default_workspace(args.default_workspace)
+    print(f"default workspace (本机空 workspace 归属): {default_local_workspace() or '<未确定>'}")
 
     if args.refresh_facts or args.classify_missing:
         if not output.is_file():

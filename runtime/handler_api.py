@@ -3241,6 +3241,10 @@ class HandlerApiMixin:
             "session_id": result["session_id"],
             "parent_session_id": session_id,
             "title": title,
+            # 派生会话自己的创建时刻：侧边栏按它挂进"会话历史"的正确月份，不必从
+            # session_id 前缀反推（前缀只是备用口径）。
+            "created_at": (session_manager.get_session_entry(result["session_id"])
+                           or {}).get("created_at") or "",
             "message_count": result["message_count"],
             "cut_index": result["cut_index"],
             "first_user_message": result["first_user_message"],
