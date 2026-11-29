@@ -1384,7 +1384,6 @@ def decode_forwarded_context(raw: Optional[str]) -> dict:
 
 # 进程级默认 workspace 的显式入口（测试/CLI 可控，见 get_default_workspace）。
 DEFAULT_WORKSPACE_ENV = "AGENTS_WORKSPACE"
-SESSION_DEFAULT_WORKSPACE_ENV = "AGENTS_SESSION_WORKSPACE"
 _default_workspace_override: "str | None" = None
 
 
@@ -1403,8 +1402,10 @@ def get_default_workspace() -> str:
     app.py 启动时选定 ``workspace_dir`` → 写入 ``AGENTS_WORKSPACE`` → ``os.chdir``，
     因此环境变量与进程 cwd 是同一事实的两个投影，解析顺序与之一致：
 
-      1. 显式覆盖：``set_default_workspace()`` / ``AGENTS_SESSION_WORKSPACE``；
-      2. ``AGENTS_WORKSPACE``（存在且为目录时采用）；
+      1. 显式覆盖：``set_default_workspace()``（CLI ``--default-workspace``、测试）；
+      2. ``AGENTS_WORKSPACE``（存在且为目录时采用）—— 它就是启动时写下的那个权威
+         workspace，所以不再设 ``AGENTS_SESSION_WORKSPACE`` 这种"会话专用"的第二
+         个旋钮：文件工具的根与会话的默认归属本来就是同一件事，两个变量迟早分叉；
       3. 进程 cwd 的 realpath（启动已 chdir 到权威 workspace）；
       4. 无法确定 → ``""``：调用方落到"未指定工作区"桶，**不自行猜路径**。
 
@@ -1416,13 +1417,9 @@ def get_default_workspace() -> str:
         # 显式 pin（CLI ``--default-workspace`` / 测试）按字面生效，不做 isdir 校验：
         # 否则"可控"就变成"必须先建目录"，CLI 预置未来路径与单元测试都无从表达。
         return os.path.realpath(os.path.abspath(os.path.expanduser(override)))
-    candidate = str(os.environ.get(SESSION_DEFAULT_WORKSPACE_ENV, "") or "").strip()
+    candidate = str(os.environ.get(DEFAULT_WORKSPACE_ENV, "") or "").strip()
     if candidate and not os.path.isdir(candidate):
         candidate = ""
-    if not candidate:
-        candidate = str(os.environ.get(DEFAULT_WORKSPACE_ENV, "") or "").strip()
-        if candidate and not os.path.isdir(candidate):
-            candidate = ""
     if not candidate:
         candidate = os.getcwd()
     if not candidate or not os.path.isdir(candidate):

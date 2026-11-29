@@ -1339,7 +1339,7 @@ def test_session_workspace_fact_rules():
 
 
 def test_default_local_workspace_follows_startup_authority(monkeypatch, tmp_path):
-    """显式配置可控：pin 覆盖 > AGENTS_SESSION_WORKSPACE > 进程 cwd。"""
+    """显式配置可控：pin 覆盖 > AGENTS_WORKSPACE > 进程 cwd（旋钮只有一个）。"""
     from runtime import common
 
     # 1) 进程级显式 pin：按字面生效（测试/CLI 可预置尚未创建的目录）
@@ -1349,20 +1349,24 @@ def test_default_local_workspace_follows_startup_authority(monkeypatch, tmp_path
     finally:
         common.set_default_workspace(None)
 
-    # 2) 环境变量：启动配置必须指向真实目录
+    # 2) 环境变量：启动配置必须指向真实目录；旋钮只有 AGENTS_WORKSPACE 一个
     env_ws = tmp_path / "envws"
     env_ws.mkdir()
-    monkeypatch.setenv(common.SESSION_DEFAULT_WORKSPACE_ENV, str(env_ws))
+    monkeypatch.setenv(common.DEFAULT_WORKSPACE_ENV, str(env_ws))
     assert common.get_default_workspace() == str(env_ws)
     #    不存在的配置值不采信（宁可落"未指定"，也不虚构工作区）
-    monkeypatch.setenv(common.SESSION_DEFAULT_WORKSPACE_ENV,
-                       str(tmp_path / "not-there"))
-    monkeypatch.setenv(common.DEFAULT_WORKSPACE_ENV, str(tmp_path / "also-not"))
+    monkeypatch.setenv(common.DEFAULT_WORKSPACE_ENV, str(tmp_path / "not-there"))
     assert common.get_default_workspace() == str(Path(common.os.getcwd()))
 
-    # 3) 没有任何配置：取进程 cwd（app.py 启动时已 chdir 到权威 workspace）
-    monkeypatch.delenv(common.SESSION_DEFAULT_WORKSPACE_ENV, raising=False)
+    # 3) 没有"会话专用"的第二个旋钮：AGENTS_SESSION_WORKSPACE 不再作数。文件工具的
+    #    根与会话的默认归属是同一件事，两个变量迟早对不上（见 get_default_workspace）。
     monkeypatch.delenv(common.DEFAULT_WORKSPACE_ENV, raising=False)
+    monkeypatch.setenv("AGENTS_SESSION_WORKSPACE", str(env_ws))
+    assert common.get_default_workspace() != str(env_ws)
+
+    # 4) 没有任何配置：取进程 cwd（app.py 启动时已 chdir 到权威 workspace）
+    monkeypatch.delenv(common.DEFAULT_WORKSPACE_ENV, raising=False)
+    monkeypatch.delenv("AGENTS_SESSION_WORKSPACE", raising=False)
     assert common.get_default_workspace() == str(Path(common.os.getcwd()))
 
     # 线程级请求 workspace 不得冒充全局默认

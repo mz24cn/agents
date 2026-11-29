@@ -178,7 +178,7 @@ def default_local_workspace() -> str:
     """本机默认 workspace（与启动权威一致），已按 workspace 分组规则归一化。
 
     解析交给 :func:`runtime.common.get_default_workspace`：显式覆盖
-    （``--default-workspace`` / ``AGENTS_SESSION_WORKSPACE``）→ ``AGENTS_WORKSPACE``
+    （``--default-workspace``）→ ``AGENTS_WORKSPACE``
     （存在且为目录）→ 进程 cwd（app.py 启动时已 chdir 到权威 workspace）。
     **不猜路径**：无法确定时返回 ""，调用方落到"未指定工作区"桶。
     """
