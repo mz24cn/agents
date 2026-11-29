@@ -696,6 +696,103 @@ class TestSlowClientTimeouts:
             srv.stop()
 
 
+class TestTlsHandshakeStaysOffTheAcceptLoop:
+    """An https server must keep accepting while clients sit half-handshaked.
+
+    ssl wraps the listening socket, and at ssl's defaults the handshake is
+    performed by ``SSLSocket.accept()`` -- inside ``TCPServer.get_request()``,
+    which runs in the *single accept-loop thread*, on an accepted socket that
+    carries no timeout.  So one client that completes the TCP handshake and then
+    never sends a ClientHello parks that thread in a bare recv() forever:
+    nothing is ever accepted again, the listen backlog fills, and the whole
+    service stops answering while the process stays alive, sleeping, and logs
+    nothing (\"web unreachable but the process is still there\").  The handshake
+    has to happen in the request's own worker thread, under a deadline.
+    """
+
+    @staticmethod
+    def _connected_but_silent(port: int) -> socket.socket:
+        """TCP-connect and send nothing -- the ClientHello never arrives."""
+        return socket.create_connection(("127.0.0.1", port), timeout=5)
+
+    @staticmethod
+    def _tls_get(port: int, timeout: float = 3.0) -> bytes:
+        raw = socket.create_connection(("127.0.0.1", port), timeout=timeout)
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        sock = ctx.wrap_socket(raw, server_hostname="anything.example")
+        try:
+            sock.sendall(
+                b"GET /v1/models HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
+            )
+            data = b""
+            while True:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                data += chunk
+            return data
+        finally:
+            sock.close()
+
+    def test_silent_clients_do_not_freeze_the_accept_loop(self, patched_paths, monkeypatch):
+        """Real clients still get through while half-handshaked ones are waiting."""
+        import runtime.server as server_module
+
+        # raising=False: against a server that still handshakes in accept() the
+        # knob does not exist yet, and the point of the test is the hang below.
+        monkeypatch.setattr(
+            server_module._ThreadingHTTPServer, "tls_handshake_timeout", 2, raising=False
+        )
+
+        srv = _make_server(patched_paths, protocol="https")
+        stuck = []
+        try:
+            stuck = [self._connected_but_silent(srv.port) for _ in range(4)]
+            started = time.monotonic()
+            try:
+                data = self._tls_get(srv.port)
+            except (socket.timeout, TimeoutError):
+                pytest.fail("a real client could not even connect: the accept loop "
+                            "is parked inside a half-handshaked connection's TLS "
+                            "handshake")
+            elapsed = time.monotonic() - started
+            assert data.startswith(b"HTTP/1.1 200 OK"), data[:80]
+            assert elapsed < 2.0, (
+                f"a real client waited {elapsed:.1f}s: the accept loop is being "
+                "held by half-handshaked connections"
+            )
+        finally:
+            for raw in stuck:
+                raw.close()
+            srv.stop()
+
+    def test_handshake_deadline_drops_a_dead_client(self, patched_paths, monkeypatch):
+        """A silent handshake costs one worker thread, and then that thread ends."""
+        import runtime.server as server_module
+
+        monkeypatch.setattr(
+            server_module._ThreadingHTTPServer, "tls_handshake_timeout", 1, raising=False
+        )
+
+        srv = _make_server(patched_paths, protocol="https")
+        raw = None
+        try:
+            raw = socket.create_connection(("127.0.0.1", srv.port), timeout=8)
+            raw.settimeout(8)
+            # The request thread gives up on the handshake after ~1s and the
+            # connection is closed; a frozen accept loop never gets this far.
+            while raw.recv(4096) != b"":
+                pass
+        except socket.timeout:
+            pytest.fail("half-handshaked client was never dropped")
+        finally:
+            if raw is not None:
+                raw.close()
+            srv.stop()
+
+
 def test_tunnel_loopback_self_call_reaches_a_tls_only_child(patched_paths):
     """The tunnel's self-call completes a real TLS handshake with this process.
 

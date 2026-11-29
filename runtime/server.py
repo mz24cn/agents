@@ -442,15 +442,65 @@ class _ThreadingHTTPServer(ThreadingHTTPServer):
     # backlog 128 -> p90 43ms / max 45ms.
     request_queue_size = 128
 
+    #: Deadline for the per-connection TLS handshake, in seconds.  A client that
+    # finishes the TCP handshake and then never sends a ClientHello costs one
+    # worker thread parked for this long -- and nothing else.
+    tls_handshake_timeout = 15.0
+
     def __init__(self, server_address, RequestHandlerClass, bind_and_activate=True,
                  ssl_context: Optional[ssl.SSLContext] = None) -> None:
         super().__init__(server_address, RequestHandlerClass, bind_and_activate)
         if ssl_context is not None:
-            # Wrap the listening socket so every accepted connection is TLS.
-            # The per-connection handshake is performed lazily on the first
-            # read, and the sni_callback attached to ssl_context selects the
-            # per-domain certificate (see _build_ssl_context).
-            self.socket = ssl_context.wrap_socket(self.socket, server_side=True)
+            # Wrap the listening socket so every accepted connection is TLS; the
+            # sni_callback attached to ssl_context still selects the per-domain
+            # certificate (see _build_ssl_context).
+            #
+            # ``do_handshake_on_connect=False`` is load-bearing, not a
+            # micro-optimisation.  With the default (True), the handshake is *not*
+            # deferred to the first read as one might assume:
+            # ssl.SSLSocket.accept() calls do_handshake() right there, inside
+            # TCPServer.get_request() -- i.e. **in the single accept-loop
+            # thread**, on a socket carrying no timeout.  So a client that
+            # completes the TCP handshake and then never sends a ClientHello
+            # (tab killed mid-connect, proxy or VPN died, laptop slept, a
+            # scanner probing the public port) parks that thread in a bare
+            # recv() forever.  No accept() ever happens again, the listen
+            # backlog fills, and every later connection just times out -- while
+            # the process itself looks perfectly healthy: listening, sleeping,
+            # nothing in the log, no exception.  Seen in production as "the web
+            # UI is unreachable but the process is still there": backlog
+            # Recv-Q 129 of a backlog of 128, main thread in
+            # ``read(fd=9, buf, 5)`` waiting two days for a TLS record header
+            # that was never sent.
+            #
+            # Deferring the handshake to finish_request() -- which
+            # ThreadingMixIn runs in the request's own thread -- keeps the
+            # accept loop down to accept() alone, and the deadline below bounds
+            # what one dead client can cost.
+            self.socket = ssl_context.wrap_socket(
+                self.socket, server_side=True, do_handshake_on_connect=False
+            )
+
+    def finish_request(self, request, client_address) -> None:
+        """Complete the TLS handshake here, i.e. in the request's own thread."""
+        do_handshake = getattr(request, "do_handshake", None)
+        if do_handshake is not None:
+            request.settimeout(self.tls_handshake_timeout)
+            try:
+                do_handshake()
+            except (ssl.SSLError, OSError) as exc:
+                # Logged here so socketserver.handle_error() does not print a
+                # traceback for what is usually just a client that walked away.
+                # Returning without building the handler is enough:
+                # process_request_thread() closes the socket in its finally.
+                logger.warning("TLS handshake from %s failed: %s",
+                               client_address, exc)
+                return
+            finally:
+                # Handler reads (long-lived SSE / WebSocket streams) must block
+                # again; the deadline covers the handshake only.
+                request.settimeout(None)
+        super().finish_request(request, client_address)
 
 
 class RuntimeHTTPServer:
