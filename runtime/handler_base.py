@@ -760,7 +760,34 @@ class HandlerBaseMixin:
                         conv(g) if conv is not None else g
                         for g, conv in zip(groups, converters)
                     )
-                getattr(self, handler_name)(*groups)
+                try:
+                    getattr(self, handler_name)(*groups)
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                    # The client walked away mid-response: expected, and the
+                    # exception must keep unwinding exactly as it did before.
+                    raise
+                except Exception as exc:
+                    # **原始异常必须原样留在日志里。** 路由处理函数里冒出来的异常以前
+                    # 只剩 socketserver.handle_error() 写往 stderr 的一段裸 traceback：
+                    # 没有时间戳、没有路由、没有 session，若部署把日志重定向到文件而
+                    # 不是终端，它压根不进日志。于是真正的错误（例如 3.7 上懒加载
+                    # category_tree_builder 时的 SyntaxError）消失，几小时后暴露出来
+                    # 的是一个毫无关系的次生症状（"Session directory already exists"）。
+                    # 这里把异常的类型、消息和完整 traceback 连同路由一起记下来，然后
+                    # **照旧向外抛**：客户端看到的结果与改动前完全一致。
+                    logger.error(
+                        "handler %s raised %s while handling %s %s (peer=%s): %s",
+                        handler_name, type(exc).__name__, method, path,
+                        getattr(self, "client_address", None), exc,
+                        exc_info=True,
+                    )
+                    try:
+                        # 让 server 层的兜底知道这里已经记过完整 traceback，只补一行，
+                        # 同一次失败不在日志里刷两段 traceback。
+                        exc._runtime_route_logged = True
+                    except (AttributeError, TypeError):  # pragma: no cover
+                        pass
+                    raise
                 return True
         return False
 

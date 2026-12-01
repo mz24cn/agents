@@ -983,7 +983,11 @@ class SessionManager:
             if self._collapse_category_copies(data):
                 changed = True
         except Exception as exc:
-            logger.warning("ensure_session_facts: 补挂失败 (session=%s): %s", session_id, exc)
+            # 建档不被挂载拖住是对的，但**原始异常要原样留下**：只打 %s(exc) 时，
+            # 懒加载 category_tree_builder 的 SyntaxError 在日志里只剩半句话，没有
+            # 文件、没有行号，事后无从与别的失败对上号。
+            logger.warning("ensure_session_facts: 补挂失败 (session=%s): %s: %s",
+                           session_id, type(exc).__name__, exc, exc_info=True)
             return False
         if not changed:
             return False
@@ -1420,7 +1424,10 @@ class SessionManager:
             }
             self._write_index(index)
         except Exception as exc:
-            logger.warning("on_session_created: 写入 index.json 失败 (session=%s): %s", session_id, exc)
+            # 带 exc_info：只打 %s(exc) 时，一次语法/编码/属性错误在日志里只剩半句话
+            # ——既不知道是哪个文件，也不知道是哪一行，事后无法与别的失败对上号。
+            logger.warning("on_session_created: 写入 index.json 失败 (session=%s): %s: %s",
+                           session_id, type(exc).__name__, exc, exc_info=True)
         # 新会话立即进入工作区目录与会话历史事实根（不依赖 LLM 标题/分类链路）。
         # 请求已经带着执行目标（workspace / remote_env）时把事实一并交给补挂：
         # 建档这一刻 conversation.json 还没有 meta，只按 meta 读会退到进程默认目录，
@@ -1437,7 +1444,13 @@ class SessionManager:
         try:
             self.ensure_session_facts(session_id, fields=fields)
         except Exception as exc:
-            logger.warning("on_session_created: 补挂事实根失败 (session=%s): %s", session_id, exc)
+            # **原始异常必须原样留存。** 这里曾经只打 ``%s``(exc)：懒加载
+            # category_tree_builder 失败时（Python 3.7 上编译不过）日志里只剩
+            # "f-string expression part cannot include a backslash" 半句话，没有
+            # 文件、没有行号、没有 traceback，事后完全无法与后面那条
+            # "Session directory already exists" 的次生症状对上号。
+            logger.warning("on_session_created: 补挂事实根失败 (session=%s): %s: %s",
+                           session_id, type(exc).__name__, exc, exc_info=True)
         # 来源标签：与建档同步落 index.json + tree.json 标签根。放在事实根之后，
         # 保证标签挂载不会被事实根的节点重建覆盖。
         cleaned = clean_labels(source_labels)
@@ -1445,8 +1458,8 @@ class SessionManager:
             try:
                 self.set_session_labels(session_id, cleaned)
             except Exception as exc:  # noqa: BLE001 - 建档已成功，标签不阻塞推理
-                logger.warning("on_session_created: 来源标签落盘失败 (session=%s): %s",
-                               session_id, exc)
+                logger.warning("on_session_created: 来源标签落盘失败 (session=%s): %s: %s",
+                               session_id, type(exc).__name__, exc, exc_info=True)
         # 工作区来源：**独立字段 workspace_origin**（规范化 environment+workspace
         # 复合键），与 labels/source_labels 完全分离 —— 从工作区节点新建的会话
         # 不会因此多出标签；聚合成员收敛据此判定"已改去别的工作区"。
@@ -1455,8 +1468,8 @@ class SessionManager:
             try:
                 self.set_session_workspace_origin(session_id, origin)
             except Exception as exc:  # noqa: BLE001 - 建档已成功，来源不阻塞推理
-                logger.warning("on_session_created: 工作区来源落盘失败 (session=%s): %s",
-                               session_id, exc)
+                logger.warning("on_session_created: 工作区来源落盘失败 (session=%s): %s: %s",
+                               session_id, type(exc).__name__, exc, exc_info=True)
 
     def set_session_workspace_origin(self, session_id: str, workspace_key: str) -> str:
         """记录/清除会话的工作区来源（规范化 environment+workspace 复合键）。

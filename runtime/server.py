@@ -508,6 +508,40 @@ class _ThreadingHTTPServer(ThreadingHTTPServer):
                 request.settimeout(None)
         super().finish_request(request, client_address)
 
+    def handle_error(self, request, client_address) -> None:
+        """把 socketserver 对"请求处理失败"的报告送进 logger，而不是只写 stderr。
+
+        socketserver 的默认实现往 ``sys.stderr`` 打一段**没有时间戳、没有路由、没有
+        会话**的裸 traceback（``Exception happened during processing of request from
+        (...)``）。部署里若日志取自 logger 流、或 stderr 与日志文件不同路，这段真实
+        错误就根本不留存；于是排查时看到的是若干分钟后的次生症状，而不是原因。实际
+        踩过的样子：Python 3.7 上懒加载 ``category_tree_builder`` 编译失败（f-string
+        里带反斜杠）在这里掀掉了新建会话的请求，日志里只剩下一句 "Session directory
+        already exists"——那是同一个请求已经建好的空目录被下一次重试撞上，与真实原因
+        毫无关系。
+
+        只改报告方式，不改行为：异常依旧由 socketserver 收尾（连接直接结束），异常
+        对象本身仍按原路径向外传播到这里。
+        """
+        exc_type, exc, _tb = sys.exc_info()
+        if exc_type is None:  # pragma: no cover - 非异常上下文调用
+            return
+        if issubclass(exc_type, (BrokenPipeError, ConnectionResetError,
+                                 ConnectionAbortedError)):
+            # 客户端中途走掉是常态（SSE / 终端 / 刷新页面），不值得刷 traceback。
+            logger.info("connection from %s closed while handling the request",
+                        client_address)
+            return
+        if getattr(exc, "_runtime_route_logged", False):
+            # _dispatch_route 已把类型、消息和完整 traceback 连同路由一起记下了，
+            # 这里只补一行落点，同一次失败不在日志里刷两段 traceback。
+            logger.error("request from %s aborted by an unhandled %s "
+                         "(traceback logged above with the route)",
+                         client_address, exc_type.__name__)
+            return
+        logger.error("unhandled %s while handling a request from %s: %s",
+                     exc_type.__name__, client_address, exc, exc_info=True)
+
 
 class RuntimeHTTPServer:
     """Lightweight HTTP API server wrapping a Runtime instance.
