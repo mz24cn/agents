@@ -614,7 +614,10 @@ def _load_file_journal(session_dir: Path, fallback_workspace: str = "") -> tuple
                 # 连接分隔符跟随 workspace 的原始风格：Windows 工作区拼出
                 # C:\proj\src\a.py，Linux 工作区拼出 /cc/agents/x.py。
                 sep = "\\" if "\\" in workspace and "/" not in workspace else "/"
-                full = f"{workspace.rstrip('/\\')}{sep}{label}"
+                # Python 3.7 rejects a backslash inside an f-string expression
+                # part, so the strip set has to be spelled outside the literal.
+                root = workspace.rstrip("/\\")
+                full = f"{root}{sep}{label}"
             else:
                 full = label
             if full not in seen:

@@ -7,12 +7,18 @@ tool calling, and registry management.
 Zero third-party dependencies — only Python standard library.
 """
 
+# PEP 563: this module's annotations must not be evaluated at import time,
+# otherwise PEP 585 builtin generics (``list[str]`` and friends) raise
+# TypeError on the Python 3.7 floor declared in pyproject.toml.
+from __future__ import annotations
+
 import ipaddress
 import json
 import logging
 import os
 import shutil
 import ssl
+import sys
 import tempfile
 import threading
 import time
