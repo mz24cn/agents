@@ -33,6 +33,11 @@
 - 构建器 `validate()` 检测到重复 membership 即拒绝写出 tree.json；
 - `attach_session_to_category()` 是**移动语义**——先挂入目标末级，再从其他末级移除，并剪除因此变空的分类及祖先；
 - fork / talk_to 派生会话经 `inherit_categories()` 继承父会话的唯一分类。
+- 标签同理：`on_session_forked` 把父会话的 `labels` 继承给衍生会话（index.json 落盘后
+  同步 tree.json 标签根挂载，fork 响应回带 `labels`，侧边栏据此把这一行就地插进当前
+  标签列表），否则分叉出去的会话悄悄丢了标签，标签列表越用越薄。两样不复制：`flag`
+  是这条会话自己的状态；`source_labels` 记的是"从哪个标签节点发起"，衍生的来源是
+  那条会话而不是某个标签。
 
 ---
 

@@ -194,21 +194,55 @@ describe('刚活跃的会话立刻按刷新后的样子出现', () => {
     expect(rowClass('s1')).toContain('status-streaming')
   })
 
-  it('派生会话也补进整体列表（不带标签，所以不该混进当前标签列表）', async () => {
+  it('派生会话带着继承的标签：当前标签列表立刻有这一行，切回最近会话也在最前', async () => {
     listShowsOldSessionMissing()
     await mountSidebar()
     await selectLabelNode()
 
+    // 后端 fork 建档时把父会话的标签继承进 index.json 并挂到标签根，响应回带
     sessionForked.sessionId = 'fork1'
     sessionForked.parentSessionId = 's1'
     sessionForked.title = '派生出来的会话'
+    sessionForked.labels = ['冒烟']
     await drain(20)
 
-    // 派生会话不带标签 → 不该出现在标签列表里
-    expect(document.querySelector('.session-list .session-row[data-session-id="fork1"]')).toBeNull()
+    expect(visibleOrder()).toEqual(['fork1', 's1'])
+    expect(rowTitle('fork1')).toContain('派生出来的会话')
 
     await backToRecent()
     expect(visibleOrder()).toEqual(['fork1', 's0'])
-    expect(rowTitle('fork1')).toContain('派生出来的会话')
+  })
+
+  it('继承来的标签与当前选中的标签无关时，不混进当前标签列表', async () => {
+    listShowsOldSessionMissing()
+    await mountSidebar()
+    await selectLabelNode()
+
+    sessionForked.sessionId = 'fork2'
+    sessionForked.parentSessionId = 's1'
+    sessionForked.title = '另一个标签下的派生'
+    sessionForked.labels = ['论文']
+    await drain(20)
+
+    expect(document.querySelector('.session-list .session-row[data-session-id="fork2"]')).toBeNull()
+
+    await backToRecent()
+    expect(visibleOrder()).toEqual(['fork2', 's0'])
+  })
+
+  it('父会话没有标签（或旧服务没回带 labels）时，派生会话不进标签列表', async () => {
+    listShowsOldSessionMissing()
+    await mountSidebar()
+    await selectLabelNode()
+
+    sessionForked.sessionId = 'fork3'
+    sessionForked.parentSessionId = 's1'
+    sessionForked.title = '无父标签的派生'
+    await drain(20)
+
+    expect(document.querySelector('.session-list .session-row[data-session-id="fork3"]')).toBeNull()
+
+    await backToRecent()
+    expect(visibleOrder()).toEqual(['fork3', 's0'])
   })
 })

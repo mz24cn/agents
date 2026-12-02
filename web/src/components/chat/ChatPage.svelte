@@ -2274,6 +2274,11 @@
       sessionForked.env = parentFacts && parentFacts.hasEnv ? parentFacts.env : null
       sessionForked.workspace = parentFacts && parentFacts.hasWorkspace ? parentFacts.workspace : null
       sessionForked.createdAt = result.created_at || null
+      // 标签同样由后端从父会话继承（建档时写 index.json + 挂进 tree.json 标签根），
+      // 这里只是把这份事实交给 Sidebar：正看着该标签列表时能立刻看到这一行。
+      sessionForked.labels = Array.isArray(result.labels) && result.labels.length
+          ? result.labels.map(String)
+          : null
       if (parentFacts) {
         rememberSessionMeta(forkedSessionId, {
           env: parentFacts.env, workspace: parentFacts.workspace,

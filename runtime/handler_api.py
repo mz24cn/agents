@@ -3189,7 +3189,7 @@ class HandlerApiMixin:
         请求体 ``{"message_index": int, "timestamp": "..."}`` 指向被点击的消息：
         一条没有工具调用的 assistant 消息（一轮推理循环的结束消息）。后端把
         该消息及其之前的全部轮次写入新会话目录，并带上对齐后的 summary.md /
-        memory.md，随后在 index.json 建档，标题沿用父会话并记录
+        memory.md，随后在 index.json 建档，标题与标签沿用父会话并记录
         ``forked_from``。新会话 ID 由后端按 ``YYMMDD_HHMMSS`` 生成。
 
         推理进行中禁止衍生：此刻 conversation.json 还没有当前轮，前端展示的
@@ -3235,16 +3235,19 @@ class HandlerApiMixin:
         )
         # 分类目录视图里，衍生会话与父会话同级同分类
         session_manager.inherit_categories(result["session_id"], session_id)
+        forked_entry = session_manager.get_session_entry(result["session_id"]) or {}
 
         self._send_json_response(200, {
             "status": "success",
             "session_id": result["session_id"],
             "parent_session_id": session_id,
             "title": title,
+            # 标签在建档时已从父会话继承（index 落盘 + tree.json 标签根挂载），这里回
+            # 带给侧边栏：当前正看着某个标签列表时衍生，不用再刷一次就能看到这一行。
+            "labels": list(forked_entry.get("labels") or []),
             # 派生会话自己的创建时刻：侧边栏按它挂进"会话历史"的正确月份，不必从
             # session_id 前缀反推（前缀只是备用口径）。
-            "created_at": (session_manager.get_session_entry(result["session_id"])
-                           or {}).get("created_at") or "",
+            "created_at": forked_entry.get("created_at") or "",
             "message_count": result["message_count"],
             "cut_index": result["cut_index"],
             "first_user_message": result["first_user_message"],

@@ -368,6 +368,55 @@ def test_on_session_forked_inherits_title_and_marks_provenance() -> None:
         assert "forked_from" not in index[parent]
 
 
+def test_on_session_forked_inherits_labels_but_not_flag() -> None:
+    """标签跟着衍生走（同分类继承一个道理），flag 是这条会话自己的状态，不复制。"""
+    import tempfile
+
+    from runtime.session_manager import SESSION_FLAGS
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        sm = SessionManager(chats_dir=tmp_dir)
+        parent = "260101_000000"
+        sm.on_session_created(parent, "question")
+        # 标签根先就位（真实部署里 tree.json 由版本门控构建，增删只往已有根里挂）
+        sm.save_category_tree({"version": 10, "tree": [
+            {"id": 6, "name": "标签", "type": "labels", "children": []},
+        ]})
+        sm.set_session_labels(parent, ["目录树", " 目录树 ", "论文"])
+        sm.set_session_flag(parent, SESSION_FLAGS[0])
+
+        sm.on_session_forked("260101_000010", parent)
+
+        index = _read_json(os.path.join(tmp_dir, "index.json"))
+        # 与 set_session_labels 同一套清洗：去空白、保序去重
+        assert index["260101_000010"]["labels"] == ["目录树", "论文"]
+        assert index["260101_000010"]["forked_from"] == parent
+        assert "flag" not in index["260101_000010"]
+        assert index[parent]["flag"] == SESSION_FLAGS[0]
+
+        # tree.json 标签根同步挂载（否则标签列表要等下次完整构建才看得到）
+        label_root = next(t for t in sm.get_category_tree()["tree"]
+                          if t.get("type") == "labels")
+        mounted = {n["name"]: [str(c) for c in n.get("children") or []]
+                   for n in label_root["children"]}
+        assert mounted["目录树"] == ["260101_000010", parent]
+        assert mounted["论文"] == ["260101_000010", parent]
+
+
+def test_on_session_forked_without_parent_labels_inherits_nothing() -> None:
+    """父会话没标签时不写出空 labels 键，老会话的形状保持不变。"""
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        sm = SessionManager(chats_dir=tmp_dir)
+        parent = "260101_000000"
+        sm.on_session_created(parent, "question")
+        sm.on_session_forked("260101_000010", parent)
+
+        index = _read_json(os.path.join(tmp_dir, "index.json"))
+        assert "labels" not in index["260101_000010"]
+
+
 def test_on_session_forked_falls_back_to_first_user_message() -> None:
     import tempfile
 
@@ -712,6 +761,7 @@ def test_fork_endpoint_creates_loadable_session(server) -> None:
     _seed_session(cm, parent)
     sm.on_session_created(parent, "first question")
     sm.set_title_manually(parent, "父会话标题")
+    sm.set_session_labels(parent, ["目录树", "推理东西"])
     # 事实根先就位（真实部署里 tree.json 由版本门控构建，增量挂载只往已有根里挂）：
     # 派生会话建档时就该落进工作区目录与会话历史 —— 归属读的是**复制过来的
     # conversation meta**，前端不需要为了"这条挂哪儿"再问一次后端。
@@ -730,6 +780,8 @@ def test_fork_endpoint_creates_loadable_session(server) -> None:
     # 派生会话自己的创建时刻一起回来：侧边栏按它挂进正确的历史月份，
     # 不必从 session_id 前缀反推（前端也确实在读这个字段）。
     assert body.get("created_at"), "fork 响应应带上派生会话的 created_at"
+    # 标签继承 + 回带：正看着某个标签列表时衍生，侧边栏不必再刷一次
+    assert body["labels"] == ["目录树", "推理东西"]
 
     # The fork is a first-class session: same load path the Sidebar uses.
     get_status, conversation = _get(server, f"/v1/sessions/{new_id}")

@@ -2324,8 +2324,9 @@
         promoteInRecentView(sid, { title, ...(labels ? { labels } : {}) })
       }
       // 标签节点下「发起新会话」：后端已把来源标签写进 index.json 并挂到该标签下，
-      // 所以这一行也属于当前正在看的列表；主题分类要等摘要分类、派生会话不带标签，
-      // 这两种情况都只能等下一次列表刷新，不能在这里瞎猜位置。
+      // 所以这一行也属于当前正在看的列表；主题分类要等摘要分类才知道落点，那种归属
+      // 没法在这里推断，只能等下一次列表刷新，不能在这里瞎猜位置。
+      // （派生会话也走同样的就地插入，见下方 fork effect：它继承父会话的标签。）
       const selectedLabel = labels ? selectedLabelName() : ''
       if (selectedLabel && labels.includes(selectedLabel)) {
         const rest = sessionRows.filter(row => row.session_id !== sid)
@@ -2366,21 +2367,35 @@
     if (!sid) return
     const parentSid = sessionForked.parentSessionId
     const title = sessionForked.title || sid
+    // 后端建档时已把父会话的标签继承过来（index.json + tree.json 标签根），这里
+    // 只是拿回带的那一份就地显示；null = 旧服务没回带，不猜。
+    const labels = Array.isArray(sessionForked.labels) && sessionForked.labels.length
+        ? sessionForked.labels
+        : null
     // 记下「衍生自哪条会话」，条目前显示一个来源标记（本次页面会话内有效）。
     if (parentSid) forkParents.set(sid, parentSid)
     // 与新建会话同一规则：刷新后派生会话就在整体列表最前，这里不刷新也一样。
     // 搜索过滤状态下只改缓存视图，不污染当前搜索结果。
     const searchable = `${title} ${sid}`.toLowerCase()
     if (!activeSearchQuery || searchable.includes(activeSearchQuery.toLowerCase())) {
-      promoteInRecentView(sid, { title })
+      promoteInRecentView(sid, { title, ...(labels ? { labels } : {}) })
     }
     // 消费掉信号：失败也消费，避免反复重试同一个 fork 结果。
     // 衍生会话的标题由服务端写进 index.json（title_given=true），按权威事实记录。
     patchFacts(sid, {
       title,
       titleGiven: true,
+      ...(labels ? { labels } : {}),
       ...(sessionForked.createdAt ? { createdAt: sessionForked.createdAt } : {}),
     }, 'user')
+    // 正看着某个标签列表时衍生：继承来的标签命中当前这个标签，这一行就属于当前
+    // 列表，就地插到最前，不必刷一次。标签节点的会话数要等下一次树刷新才对得上——
+    // 这里**不**为它刷整棵树（理由见下方：刷新会把刚挂好的本地归属抹掉）。
+    const selectedLabel = labels ? selectedLabelName() : ''
+    if (selectedLabel && labels.includes(selectedLabel)) {
+      const rest = sessionRows.filter(row => row.session_id !== sid)
+      sessionRows = [{ session_id: sid, title, labels: [...labels] }, ...rest]
+    }
     // 派生会话复制父会话的环境/工作区（后端复制 meta），月份是它自己的创建时刻：
     // 当场挂到同一个工作区目录和当前月份下；没观察到归属就只挂月份，不猜目录。
     mountSessionLocally(sid, {
@@ -2395,6 +2410,7 @@
     sessionForked.env = null
     sessionForked.workspace = null
     sessionForked.createdAt = null
+    sessionForked.labels = null
 
     // 这里**不**为了归属再拉一次整棵树：派生会话复制父会话的环境/工作区，创建时刻就是
     // 它自己的月份，这些输入这一页全都有（见 $lib/session-mount.js）。刷新反而会把刚在

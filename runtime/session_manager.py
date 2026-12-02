@@ -1496,11 +1496,17 @@ class SessionManager:
         title: Optional[str] = None,
         first_user_message: Optional[str] = None,
     ) -> str:
-        """衍生会话建档：沿用父会话标题，并记录 ``forked_from`` 溯源字段。
+        """衍生会话建档：沿用父会话标题与标签，并记录 ``forked_from`` 溯源字段。
 
         标题优先取显式传入值，其次父会话标题，最后退回首条用户消息
         （``on_session_created`` 的默认行为）。``forked_from`` 让侧边栏可以
         标出衍生会话，也保留了「这条会话从哪里来」的信息。
+
+        标签与 ``inherit_categories`` 继承分类同一个道理：衍生出来的会话是同
+        一条线上的后续，用户期望它仍然留在原来的标签列表里（否则标签越用越薄
+        ——分叉出去的会话悄悄丢了标签）。两样东西**不**跟着复制：``flag`` 是这条
+        会话自己的状态（进行中/已完成/出错）；``source_labels`` 记录的是"从哪个
+        标签节点发起"，衍生的来源是那条会话而不是某个标签。
 
         Args:
             session_id: 新建的衍生会话 ID。
@@ -1524,9 +1530,15 @@ class SessionManager:
             if inherited:
                 entry["title"] = inherited[:100]
             entry["forked_from"] = parent_session_id
+            inherited_labels = clean_labels(parent_entry.get("labels") or [])
+            if inherited_labels:
+                entry["labels"] = inherited_labels
 
             index[session_id] = entry
             self._write_index(index)
+            if inherited_labels:
+                # index 是权威一份，tree.json 标签根跟着对齐（同 set_session_labels）
+                self._sync_tree_labels(session_id, inherited_labels)
             return str(entry.get("title") or "")
         except Exception as exc:
             logger.warning(
