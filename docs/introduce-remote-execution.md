@@ -126,7 +126,7 @@ https://user:password@host:7988/
 必要时 execv 重启后端）与动态源完全一致（实现见 `runtime/static_release.py`）：
 
 ```
-GET <base>/version          ← op=hello 的等价物：JSON 版本快照
+GET <base>/versions.json    ← op=hello 的等价物：JSON 版本快照
 GET <base>/release.tar.gz   ← op=delta 的等价物：全量 overlay tar（不含任何配置）
 ```
 
@@ -139,15 +139,15 @@ GET <base>/release.tar.gz   ← op=delta 的等价物：全量 overlay tar（不
 - **不带凭据**：URL 里的 `?token=` 与 `user:pass@` 会被剥掉，也不补 `Authorization`——
   把本机服务 token 发给 github.com 是纯粹的泄露面，公开 asset 本来就不需要鉴权；
 - **先验再落盘**：gzip magic → tarfile 可解析 → 「树像不像 Agent Service」，
-  全过了才交给覆盖步骤；`version` 里声明过 `sha256` 的，下载回来还要比对
+  全过了才交给覆盖步骤；`versions.json` 里声明过 `sha256` 的，下载回来还要比对
   （发现「asset 挂错 tag」「下到一半」这两类问题）；
 - **配置轴留空即无需更新**：公开发布不带 `models.json` / `mcp_servers.json` /
-  `auth_token.json` 等，`version` 里 `last_config` 为空，界面据此判定「配置无需更新」，
+  `auth_token.json` 等，`versions.json` 里 `last_config` 为空，界面据此判定「配置无需更新」，
   已装环境的配置与密钥在更新过程中一律不动。
 
-发布侧要配套产出这四件（`.github/scripts/build_release.py` 一次生成，tag 推送即发布）：
+发布侧要配套产出这三件（`.github/scripts/build_release.py` 一次生成，tag 推送即发布）：
 `agent-service-setup.sh` / `agent-service-setup.ps1`（装新实例）、`release.tar.gz`
-（已装实例升级）、`version` 与 `versions.json`（同一份内容，后者给人点开看）。缺 `version`
+（已装实例升级）、`versions.json`（版本快照，机器和人读同一件 asset）。缺 `versions.json`
 或 `release.tar.gz`，「检查更新」就会失败——构建脚本里的 `check_static_contract` 就是用来
 防止这条链断在半路的。自建镜像只需把同名文件按 `<base>/…` 摆好，指向它即可。
 

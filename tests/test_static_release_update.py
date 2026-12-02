@@ -14,7 +14,7 @@
 ``runtime.static_release.py`` 把这两个请求换成两个静态文件，其余流程（版本比较 →
 overlay 覆盖 → 需要时 execv 重启后端）与动态源完全一致：
 
-    GET <base>/version          ← op=hello 的等价物（JSON 版本快照）
+    GET <base>/versions.json    ← op=hello 的等价物（JSON 版本快照）
     GET <base>/release.tar.gz   ← op=delta 的等价物（全量、不含配置的 overlay tar）
 
 GitHub Releases 只把 ``/releases/latest/download/<asset>`` 路由到 CDN，所以每个候选
@@ -66,6 +66,10 @@ from runtime.static_release import (
     version_candidate_urls,
 )
 
+# 版本快照的契约名。刻意写死字面量而不用 runtime 里的常量：契约就是这个名字，
+# 常量被改坏时这里要响（version_candidate_urls 那条测试也在盯同一件事）。
+MANIFEST_FILENAME = "versions.json"
+
 
 # ---------------------------------------------------------------------------
 # 一个最小但完整的 Agent Service 源码树（打包器只认这个形状）
@@ -110,7 +114,7 @@ def _release_package(tree: str, data_dir: str) -> bytes:
 
 
 def _version_file(tree: str, data_dir: str, package: "bytes | None") -> dict:
-    """跟 .github/scripts/build_release.py 写出的那份 version 同形状。"""
+    """跟 .github/scripts/build_release.py 写出的那份 versions.json 同形状。"""
     stamps = compute_setup_versions(EnvManager(os.path.join(data_dir, "env.json")),
                                     data_dir, tree)
     manifest: dict = {
@@ -177,10 +181,10 @@ def _static_site(tmp_path, tree: str, *, package: "bytes | None" = "keep",
             fh.write(package)
     manifest = _version_file(tree, data_dir, package if package else None)
     if version_file == "keep":
-        with open(site / "version", "w", encoding="utf-8") as fh:
+        with open(site / MANIFEST_FILENAME, "w", encoding="utf-8") as fh:
             json.dump(manifest, fh)
     elif version_file is not None:
-        with open(site / "version", "w", encoding="utf-8") as fh:
+        with open(site / MANIFEST_FILENAME, "w", encoding="utf-8") as fh:
             json.dump(version_file, fh)
     if script_asset:
         with open(site / "agent-service-setup.sh", "wb") as fh:
@@ -190,7 +194,7 @@ def _static_site(tmp_path, tree: str, *, package: "bytes | None" = "keep",
             "bytes": len(script_asset),
             "sha256": hashlib.sha256(script_asset).hexdigest(),
         }
-        with open(site / "version", "w", encoding="utf-8") as fh:
+        with open(site / MANIFEST_FILENAME, "w", encoding="utf-8") as fh:
             json.dump(manifest, fh)
 
     with _serve(str(tmp_path / "site")) as origin:
@@ -234,8 +238,6 @@ def test_static_base_is_the_root_that_static_files_hang_off() -> None:
 def test_each_candidate_is_tried_both_as_file_and_as_github_asset() -> None:
     base = "https://github.com/mz24cn/agents/releases/latest"
     assert version_candidate_urls(base) == [
-        f"{base}/version",
-        f"{base}/download/version",
         f"{base}/versions.json",
         f"{base}/download/versions.json",
     ]
@@ -266,8 +268,8 @@ def test_a_site_without_a_version_file_says_which_urls_it_tried(tmp_path) -> Non
         with pytest.raises(StaticReleaseError) as exc:
             fetch_release_snapshot(static_release_base(source))
     attempted = exc.value.attempted
-    assert attempted[0].endswith("/version")
-    assert any(url.endswith("/download/version") for url in attempted)
+    assert attempted[0].endswith("/versions.json")
+    assert any(url.endswith("/download/versions.json") for url in attempted)
     assert "HTTP 404" in str(exc.value)
 
 

@@ -1,7 +1,7 @@
 name: release
 
 # 打 tag 即发版：git tag -a v0.1.0 -m ... && git push origin v0.1.0
-# 产物除自解压安装脚本外，还有 version / release.tar.gz —— 它们是「已装好的实例」
+# 产物除自解压安装脚本外，还有 versions.json / release.tar.gz —— 它们是「已装好的实例」
 # 在线更新要取的两个静态文件（见 runtime/static_release.py），少传一个这条链就断。
 on:
   push:
@@ -60,7 +60,7 @@ jobs:
           python-version: "3.12"
 
       # 构建 + 自检：payload 里不能有配置、装完两遍不能动过 ~/.agents_runtime、
-      # version 与 release.tar.gz 必须成对且 sha256 对得上。
+      # versions.json 与 release.tar.gz 必须成对且 sha256 对得上。
       - name: Build installer
         run: python3 .github/scripts/build_release.py --version "${{ steps.ver.outputs.tag }}" --formats sh ps1
 
@@ -92,7 +92,6 @@ jobs:
             dist/release/agent-service-setup.sh
             dist/release/agent-service-setup.ps1
             dist/release/release.tar.gz
-            dist/release/version
             dist/release/versions.json
             dist/release/sha256sums.txt
           body: |
@@ -109,6 +108,6 @@ jobs:
             ```
 
             已经装过的实例**不用重跑安装脚本**：安装时预置的更新源就是本 release，
-            页面上的 `version` + `release.tar.gz` 就是「检查更新 → 立即更新」取的两样东西。
+            页面上的 `versions.json` + `release.tar.gz` 就是「检查更新 → 立即更新」取的两样东西。
 
             校验：`sha256sum -c sha256sums.txt`（asset 与本 release 同级）。

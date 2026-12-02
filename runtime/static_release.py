@@ -9,11 +9,11 @@
   差量。于是那两个请求换成两个**静态文件**，其余流程（版本比较 → overlay 覆盖
   → 需要时 execv 重启后端）与动态源完全一致：
 
-      GET <base>/version          ← op=hello 的等价物：JSON 版本快照
+      GET <base>/versions.json    ← op=hello 的等价物：JSON 版本快照
       GET <base>/release.tar.gz   ← op=delta 的等价物：全量 overlay tar（不含配置）
 
   GitHub 只把 ``/releases/latest/download/<asset>`` 路由到它自己的 CDN，
-  ``/releases/latest/version`` 这种字面路径会 404。所以每个候选都按
+  ``/releases/latest/versions.json`` 这种字面路径会 404。所以每个候选都按
   「字面静态约定 → GitHub asset 路径」各试一次：自建静态站按前者，GitHub
   Releases 按后者，两边都只依赖「同名文件挂在那儿」。
 
@@ -54,9 +54,10 @@ logger = logging.getLogger("runtime.static_release")
 # 别名，永远指向最新一次非 draft、非 prerelease 的 release）。
 STATIC_SOURCE_MARKER = "/latest"
 
-# 两个静态文件的名字。version 是契约名（op=hello 的等价物），versions.json 是
-# 同一份内容的别名，方便人从浏览器里点开看；发布工具两个都写。
-VERSION_FILENAMES = ("version", "versions.json")
+# 静态快照文件的**唯一**契约名（op=hello 的等价物）。曾经还发过一份同名内容的
+# ``version`` 别名，那是多余的：release 上两个 asset 是一模一样的字节，而人从浏览器
+# 点开看本来就该看 .json 那个。少一个 asset，发版也少一件可能漏挂的东西。
+VERSION_FILENAMES = ("versions.json",)
 PACKAGE_FILENAME = "release.tar.gz"
 
 # GitHub 的 asset 下载地址是 <base>/download/<asset>；静态站则直接 <base>/<asset>。

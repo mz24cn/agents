@@ -19,14 +19,15 @@
     而不是打出一个没有 Web UI 的安装包（``frontend_build_version`` 正是
     在线更新用来判断"前端构建是否完整"的那道闸，这里复用它）。
 
-同一个 release 必须带齐四样东西，少一样「在线更新」就断在半路：
+同一个 release 必须带齐三样东西，少一样「在线更新」就断在半路：
 
   * ``agent-service-setup.sh`` / ``.ps1``：装新机器用（自解压，含代码不含配置）。
   * ``release.tar.gz``：已装实例升级用的**全量无配置代码包**。静态站上没有实例在
     跑、做不出差量包，所以 ``op=delta`` 在这里等价于「取最新全量包」。
-  * ``version``：等效于 ``op=hello`` 的静态版本快照（``frontend_build`` /
-    ``backend_build`` 填真值，``last_config`` 留空表示「配置无需更新」）。
-  * ``versions.json``：``version`` 的同内容别名，为的是浏览器点开就是可读 JSON。
+  * ``versions.json``：等效于 ``op=hello`` 的静态版本快照（``frontend_build`` /
+    ``backend_build`` 填真值，``last_config`` 留空表示「配置无需更新」）。浏览器
+    点开就是可读 JSON，所以只发这一份——先前那个内容一模一样的 ``version`` 别名
+    已去掉，发版少一件 asset，也少一件可能漏挂的东西。
 
 用法::
 
@@ -37,7 +38,7 @@
 
 ``--smoke``（默认开）会把生成的脚本真正跑一遍：在临时目录里解压安装，检查
 ``app/app.py`` 与 ``web/dist/index.html`` 都到位、payload 里没有配置文件，并且
-预置的 models.json 在连装两遍后原封不动；另外核一遍 ``version`` 与
+预置的 models.json 在连装两遍后原封不动；另外核一遍 ``versions.json`` 与
 ``release.tar.gz`` 这对静态文件确实是被认得出的更新源、且包能解开。
 """
 
@@ -82,9 +83,9 @@ PAYLOAD_HEREDOC = "__AGENTS_TAR_GZ_BASE64__"
 ASSET_NAMES = {"sh": "agent-service-setup.sh", "ps1": "agent-service-setup.ps1"}
 # 已装实例在线更新要取的那个包：op=delta 的静态等价物（全量、无配置）。
 PKG_NAME = "release.tar.gz"
-# 版本快照的真名与别名。GitHub 没法给 asset 声明 Content-Type，点开 asset 只会触发
-# 下载，所以同一份内容挂两个名字：`version` 给程序读，`versions.json` 给人看。
-VERSION_NAME = "version"
+# 版本快照的文件名，也是唯一的契约名。GitHub 没法给 asset 声明 Content-Type，点开
+# asset 只会触发下载，所以名字直接取 .json：机器读的和人点开看的是同一件 asset。
+# （早期还额外发过一份内容相同的 `version` 别名，已去掉。）
 MANIFEST_NAME = "versions.json"
 # 安装脚本里 SETUP_SOURCE 的预置值。以 `/latest` 结尾就是在声明「这是个纯静态发布
 # 站、上面没有实例在线」（见 runtime/static_release.py）；GitHub 会把
@@ -170,7 +171,7 @@ def build_script(empty_data_dir: str, script_format: str, source_url: str) -> by
     SETUP_SOURCE.  It has to be a *static release* URL (ending in ``/latest``):
     a public download site has no live instance, so ``op=hello`` / ``op=push``
     are not there, and ``runtime/static_release.py`` reads this release's
-    ``version`` / ``release.tar.gz`` instead.  Passing "" on purpose leaves the
+    ``versions.json`` / ``release.tar.gz`` instead.  Passing "" on purpose leaves the
     instance with no update source at all (``--no-source``).
     """
     manager = EnvManager(os.path.join(empty_data_dir, "env.json"))
@@ -279,7 +280,7 @@ def verify_package(package: bytes) -> "tuple[set, int]":
 
 
 def _package_refs(artifacts: "list") -> "dict":
-    """version 文件里的 ``packages``：哪些 asset 可以当更新包，按更新器的尝试顺序排。
+    """``versions.json`` 里的 ``packages``：哪些 asset 可以当更新包，按更新器的尝试顺序排。
 
     ``release.tar.gz`` 是第一选择；安装脚本里内嵌的是同一份 payload，所以也算
     （某次发布只挂了脚本、没挂 tar 时，运行时会把 payload 从脚本里取出来）。
@@ -301,10 +302,10 @@ def check_static_contract(out_dir: str, source_url: str, version: str) -> None:
     """The release directory must really work as a SETUP_SOURCE.
 
     A public release that ships only installers is a dead end for an installed
-    instance: the updater needs ``version`` to decide whether to update and
+    instance: the updater needs ``versions.json`` to decide whether to update and
     ``release.tar.gz`` to do it, both reachable by deriving URLs from the URL the
-    installer wrote into env.json.  Checking the three files against each other
-    here is what stops that contract from rotting.
+    installer wrote into env.json.  Checking those files against each other here
+    is what stops that contract from rotting.
     """
     if not source_url:
         print("contract   : 跳过（--no-source：安装出的实例不记录任何更新源）")
@@ -312,35 +313,35 @@ def check_static_contract(out_dir: str, source_url: str, version: str) -> None:
     if not is_static_release_source(source_url):
         fail(f"预置的 SETUP_SOURCE {source_url!r} 不会被认成静态发布源（必须以 /latest 结尾）")
     base = static_release_base(source_url)
-    for name, url_name in ((VERSION_NAME, "version"), (PKG_NAME, "release.tar.gz")):
+    for name in (MANIFEST_NAME, PKG_NAME):
         path = os.path.join(out_dir, name)
         if not os.path.isfile(path):
             fail(f"{source_url} 要当更新源就必须有 {name}；本次没生成")
-        print(f"  · {base}/{url_name} -> {name}")
+        print(f"  · {base}/{name} -> {name}")
 
-    with open(os.path.join(out_dir, VERSION_NAME), encoding="utf-8") as fh:
+    with open(os.path.join(out_dir, MANIFEST_NAME), encoding="utf-8") as fh:
         snapshot = json.load(fh)
     if snapshot.get("version") != version:
-        fail("version 文件里的 version 与本次 tag 不一致")
+        fail(f"{MANIFEST_NAME} 里的 version 与本次 tag 不一致")
     for key in ("frontend_build", "backend_build"):
         if not snapshot.get(key):
-            fail(f"version 文件的 {key} 为空 —— 已装实例会认为这个源没有可升级的前端/后端")
+            fail(f"{MANIFEST_NAME} 的 {key} 为空 —— 已装实例会认为这个源没有可升级的前端/后端")
     if snapshot.get("last_config"):
-        fail("version 文件的 last_config 非空：公开包不带配置，配置版本必须留空")
+        fail(f"{MANIFEST_NAME} 的 last_config 非空：公开包不带配置，配置版本必须留空")
 
-    # The updater verifies the declared digest when the version file declares one,
+    # The updater verifies the declared digest when the snapshot declares one,
     # so a mismatch would look like a corrupted download on the user's machine.
     # That applies to the script fallback as much as to the tar.
     for suffix, entry in sorted((snapshot.get("packages") or {}).items()):
         name = str((entry or {}).get("name", "")).strip()
         expected = str((entry or {}).get("sha256", "")).strip()
         if not name or not expected:
-            fail(f"version 文件的 packages.{suffix} 缺 name/sha256 —— 更新器没法核验")
+            fail(f"{MANIFEST_NAME} 的 packages.{suffix} 缺 name/sha256 —— 更新器没法核验")
         path = os.path.join(out_dir, name)
         if not os.path.isfile(path):
-            fail(f"version 文件的 packages.{suffix} 指向 {name}，本次没有生成")
+            fail(f"{MANIFEST_NAME} 的 packages.{suffix} 指向 {name}，本次没有生成")
         if sha256_file(path) != expected:
-            fail(f"version 文件里声明的 {name} sha256 与磁盘上的不一致")
+            fail(f"{MANIFEST_NAME} 声明的 {name} sha256 与磁盘上的不一致")
         print("  · %s/%s -> %s (%s)" % (base, name, suffix, expected[:12] + "…"))
 
 
@@ -500,10 +501,10 @@ def main(argv: "list") -> int:
     finally:
         shutil.rmtree(empty_data, ignore_errors=True)
 
-    # checksums + the version pointer.  `version` is what an installed instance
-    # fetches in place of op=hello; `versions.json` is the identical file under a
-    # name a human can click in the browser.  `sha256sums.txt` covers everything,
-    # consumable with (cd <dir> && sha256sum -c sha256sums.txt).
+    # checksums + the version pointer.  `versions.json` is the one file an
+    # installed instance fetches in place of op=hello — machine and human read the
+    # same asset.  `sha256sums.txt` covers everything, consumable with
+    # (cd <dir> && sha256sum -c sha256sums.txt).
     pointer = {
         "version": version,
         "repo": slug,
@@ -530,14 +531,12 @@ def main(argv: "list") -> int:
         "install_sh": ("curl -fsSL https://github.com/%s/releases/latest/download/%s | sh"
                        % (slug, ASSET_NAMES["sh"])),
     }
-    for name in (VERSION_NAME, MANIFEST_NAME):
-        with open(os.path.join(out_dir, name), "w", encoding="utf-8") as fh:
-            json.dump(pointer, fh, ensure_ascii=False, indent=2)
-            fh.write("\n")
-    artifacts.append({"file": VERSION_NAME, "bytes": 0,
-                      "sha256": sha256_file(os.path.join(out_dir, VERSION_NAME))})
-    artifacts.append({"file": MANIFEST_NAME, "bytes": 0,
-                      "sha256": sha256_file(os.path.join(out_dir, MANIFEST_NAME))})
+    manifest_path = os.path.join(out_dir, MANIFEST_NAME)
+    with open(manifest_path, "w", encoding="utf-8") as fh:
+        json.dump(pointer, fh, ensure_ascii=False, indent=2)
+        fh.write("\n")
+    artifacts.append({"file": MANIFEST_NAME, "bytes": os.path.getsize(manifest_path),
+                      "sha256": sha256_file(manifest_path)})
 
     with open(os.path.join(out_dir, "sha256sums.txt"), "w", encoding="utf-8") as fh:
         for item in artifacts:

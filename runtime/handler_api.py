@@ -1815,7 +1815,7 @@ class HandlerApiMixin:
         400 ``source_auth``（源端拒绝授权）/ 502 ``source_unreachable``。
 
         源地址以 ``/latest`` 结尾时视为**静态发布源**（GitHub Releases 那类），
-        没有服务端可以问 ``op=hello``：换成读一个静态文件 ``<base>/version``
+        没有服务端可以问 ``op=hello``：换成读一个静态文件 ``<base>/versions.json``
         （见 :mod:`runtime.static_release`），返回的 remote 快照字段不变。
         """
         if self.command != "GET":
@@ -1827,7 +1827,7 @@ class HandlerApiMixin:
             return
         if is_static_release_source(source):
             # 静态发布源（…/releases/latest）：op=hello 换成取一个静态文件
-            # <base>/version，其余（返回 remote + local）完全一致。
+            # <base>/versions.json，其余（返回 remote + local）完全一致。
             hello = self._static_release_probe(source)
             if hello is None:
                 return
@@ -1870,7 +1870,7 @@ class HandlerApiMixin:
         """Download a remote setup delta and apply it to the local environment.
 
         以 ``/latest`` 结尾的源走静态发布路径（见 :meth:`_apply_static_release_update`）：
-        服务端算不了差量，那两个请求换成 ``<base>/version`` 与 ``<base>/release.tar.gz``。
+        服务端算不了差量，那两个请求换成 ``<base>/versions.json`` 与 ``<base>/release.tar.gz``。
         """
         source = str(self._get_query_param("source", "")).strip()
         frontend_build = str(self._get_query_param("frontend_build", "")).strip()
@@ -2004,7 +2004,7 @@ class HandlerApiMixin:
                                      update_lock) -> None:
         """从静态发布源做一次全量覆盖更新（``op=update`` 的静态路径）。
 
-        两个请求都落到静态文件上：``<base>/version`` 给版本快照，
+        两个请求都落到静态文件上：``<base>/versions.json`` 给版本快照，
         ``<base>/release.tar.gz`` 给全量 overlay 包（不含任何配置）。包在盖到
         任何文件之前先整体验证（gzip magic、tar 可解析、树像不像 Agent Service），
         本环境的 token / URL 凭据也永远不会发给静态站。
