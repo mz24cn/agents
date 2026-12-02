@@ -48,7 +48,7 @@ function turn(n) {
 const conversation = (n) => Array.from({ length: n }, (_, i) => turn(i + 1)).flat()
 
 const visibleGroups = () => Array.from(document.querySelectorAll('.group')).map(el => Number(el.dataset.startIndex))
-const banner = () => document.querySelector('button.history-fold')
+const banner = () => document.querySelector('.history-fold')
 
 describe('MessageList — 推理中的会话流式追加时折叠窗口保持稳定', () => {
   beforeEach(() => setLang('zh'))
@@ -98,6 +98,28 @@ describe('MessageList — 推理中的会话流式追加时折叠窗口保持稳
     expect(visibleGroups()).toEqual([0, 6, 8, 10])
     expect(document.body.textContent).not.toContain('问题3')
     expect(document.body.textContent).toContain('问题6')
+    expect(banner().textContent).toBe(foldText)
+  })
+
+  it('先点过「显示最后两轮会话」，流式帧不会把放开的那两轮收走', () => {
+    const base = conversation(6)
+    enter(base)
+    document.querySelector('.history-fold-reveal').click()
+    flushSync()
+    const revealed = visibleGroups()
+    // 6 轮：隐藏段是中间三轮（2、4、6），放开末端两轮后只剩 start 2 还藏着。
+    expect(revealed).toEqual([0, 4, 6, 8, 10])
+    const foldText = banner().textContent
+    expect(foldText).toContain('已省略中间 1 轮对话（2 条消息）')
+
+    streamFrame([
+      ...base,
+      { role: 'assistant', content: '', tool_calls: [{ id: 'live9', name: 'read_file' }], timestamp: '2026-01-01T00:00:50.000Z' },
+      { role: 'tool', content: 'ok', tool_use_id: 'live9', timestamp: '2026-01-01T00:00:51.000Z' },
+    ])
+
+    // 放开的轮次属于快照里的中间轮次，流式帧只会长在最后一轮上 —— 能收起它们的只有横幅本身。
+    expect(visibleGroups()).toEqual(revealed)
     expect(banner().textContent).toBe(foldText)
   })
 })

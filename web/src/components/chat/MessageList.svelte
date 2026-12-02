@@ -10,7 +10,7 @@
   import { resolveFileJournalTurnKey } from '../../lib/file-journals.js'
   import { isToolErrorContent } from '../../lib/tool-result.js'
   import { buildTurnAgentGrouping } from '../../lib/message-groups.js'
-  import { computeHistoryFold, scanTurns, snapshotBoundaryStart, turnContaining, turnsInSnapshot } from '../../lib/message-history-fold.js'
+  import { computeHistoryFold, HISTORY_FOLD_REVEAL_TURNS, scanTurns, snapshotBoundaryStart, turnContaining, turnsInSnapshot } from '../../lib/message-history-fold.js'
   import { canForkMessage, lastForkableIndex } from '../../lib/session-fork.js'
   import { currentSession, messageScrollRequest } from '../../lib/session-state.svelte.js'
 
@@ -22,6 +22,10 @@
   // 长会话默认只渲染第一轮 + 最后两轮（见 lib/message-history-fold.js）。这条会话里用户
   // 点过横幅之后置位；MessageList 按 sessionId 重建，所以换会话又回到默认折叠。
   let historyExpanded = $state(false)
+  // 点过几次「显示最后两轮会话」：每点一次，从隐藏段的末端放开 2 轮（离已显示的尾窗最近的
+  // 那两轮），横幅留在原处只把省掉的轮数改小。这样既能逐次往回看，也不用一次把几十轮全拉
+  // 进 DOM。
+  let historyRevealed = $state(0)
 
   let replyModeOverrides = $state(new Set())
   
@@ -144,7 +148,10 @@
   let foldSnapshotStart = null
   const historyFold = $derived.by(() => {
     foldSnapshotStart = snapshotBoundaryStart(turns, foldSnapshotStart)
-    return computeHistoryFold(turnsInSnapshot(turns, foldSnapshotStart), { expanded: historyExpanded })
+    return computeHistoryFold(turnsInSnapshot(turns, foldSnapshotStart), {
+      expanded: historyExpanded,
+      revealCount: historyRevealed * HISTORY_FOLD_REVEAL_TURNS,
+    })
   })
 
   // 计算消息分组：折叠窗口外的轮次只留一个 historyHidden 标记，agent 分组那套重活
@@ -553,16 +560,22 @@
       {/if}
 
       {#if group.historyFoldAfter}
-        <!-- 全宽单行横幅：中间轮次为加速显示而不渲染，点击才补全（含其用户消息与紧凑/详细回复） -->
-        <button
-          class="history-fold"
-          type="button"
-          title={t('historyFoldExpand')}
-          onclick={() => { historyExpanded = true }}
-        >
+        <!-- 全宽单行横幅：中间轮次为加速显示而不渲染。两个动作各自独立 —— 「显示最后两轮会
+             话」每次只把隐藏段末端的两轮拉回来（横幅还在，只是少省两轮），「点击显示完整会
+             话历史」一次到底。 -->
+        <div class="history-fold">
           <span class="history-fold-text">{t('historyFoldHint', { turns: historyFold.hiddenTurns, messages: historyFold.hiddenMessages })}</span>
-          <span class="history-fold-action">{t('historyFoldExpand')}</span>
-        </button>
+          <button
+            class="history-fold-action history-fold-expand"
+            type="button"
+            onclick={() => { historyExpanded = true }}
+          >{t('historyFoldExpand')}</button>
+          <button
+            class="history-fold-action history-fold-reveal"
+            type="button"
+            onclick={() => { historyRevealed += 1 }}
+          >{t('historyFoldReveal')}</button>
+        </div>
       {/if}
     {/each}
   {/if}
@@ -611,7 +624,7 @@
     gap: 12px;
   }
 
-  /* 省略中间轮次的横幅：全宽、单行，整条可点 */
+  /* 省略中间轮次的横幅：全宽、单行，两个动作链接排在文案后面 */
   .history-fold {
     align-self: stretch;
     width: 100%;
@@ -629,7 +642,6 @@
     font-size: 0.8rem;
     line-height: 1.5;
     white-space: nowrap;
-    cursor: pointer;
   }
   .history-fold:hover {
     border-color: var(--primary, #4a9eff);
@@ -640,10 +652,21 @@
     overflow: hidden;
     text-overflow: ellipsis;
   }
+  /* 横幅里的两个动作：看起来是链接，实际是按钮（键盘可 Tab 到） */
   .history-fold-action {
     flex-shrink: 0;
+    padding: 0;
+    border: none;
+    background: none;
+    font-family: inherit;
+    font-size: inherit;
     color: var(--primary, #4a9eff);
     text-decoration: underline;
+    cursor: pointer;
+  }
+  .history-fold-action:hover {
+    opacity: 0.75;
+    text-decoration: none;
   }
 
   /* Detailed mode keeps the original, visually invisible grouping container. */

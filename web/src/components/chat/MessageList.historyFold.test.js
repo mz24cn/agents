@@ -48,7 +48,10 @@ function conversation(turnCount) {
 }
 
 const visibleGroups = () => Array.from(document.querySelectorAll('.group')).map(el => Number(el.dataset.startIndex))
-const banner = () => document.querySelector('button.history-fold')
+const banner = () => document.querySelector('.history-fold')
+// 横幅里两个动作：「显示最后两轮会话」逐次放开隐藏段末端，「点击显示完整会话历史」一次到底。
+const revealAction = () => document.querySelector('.history-fold-reveal')
+const expandAction = () => document.querySelector('.history-fold-expand')
 
 describe('MessageList — 长会话默认只渲染第一轮和最后两轮', () => {
   beforeEach(() => setLang('zh'))
@@ -86,7 +89,7 @@ describe('MessageList — 长会话默认只渲染第一轮和最后两轮', () 
 
   it('点击横幅：中间轮次的用户消息和回复全都补上，横幅退场', () => {
     render(conversation(4))
-    banner().click()
+    expandAction().click()
     flushSync()
     expect(banner()).toBeNull()
     expect(visibleGroups()).toEqual([0, 2, 4, 6])
@@ -105,7 +108,7 @@ describe('MessageList — 长会话默认只渲染第一轮和最后两轮', () 
     render(conversation(5), { displayMessageDetails: true })
     expect(visibleGroups()).toEqual([0, 6, 8])
     expect(document.body.textContent).not.toContain('回答3')
-    banner().click()
+    expandAction().click()
     flushSync()
     expect(document.body.textContent).toContain('回答3')
     expect(document.body.textContent).toContain('问题3')
@@ -129,5 +132,100 @@ describe('横幅样式：全宽单行（jsdom 不注入 scoped 样式，只能�
     expect(rule[1]).toMatch(/align-self:\s*stretch/)
     expect(rule[1]).toMatch(/width:\s*100%/)
     expect(rule[1]).toMatch(/white-space:\s*nowrap/)
+  })
+
+  it('.history-fold-action 是链接样式的按钮', () => {
+    const actionRule = source.match(/\.history-fold-action\s*\{([^}]*)\}/)
+    expect(actionRule, 'MessageList.svelte 需要保留 .history-fold-action 样式').toBeTruthy()
+    expect(actionRule[1]).toMatch(/cursor:\s*pointer/)
+    expect(actionRule[1]).toMatch(/border:\s*none/)
+  })
+})
+
+describe('横幅上的「显示最后两轮会话」：一次放开隐藏段末端的两轮', () => {
+  beforeEach(() => setLang('zh'))
+
+  it('点一次只补末端两轮，横幅还在、省略数字变小', () => {
+    render(conversation(7))
+    expect(visibleGroups()).toEqual([0, 10, 12])
+    expect(banner().textContent).toContain('已省略中间 4 轮对话（8 条消息）')
+
+    revealAction().click()
+    flushSync()
+
+    // 放开的是紧挨着尾窗那两轮（start 6、8）；最靠近头轮的两轮（start 2、4）仍然不进 DOM。
+    expect(visibleGroups()).toEqual([0, 6, 8, 10, 12])
+    const text = document.body.textContent
+    expect(text).toContain('问题4')
+    expect(text).toContain('回答4')
+    expect(text).not.toContain('问题2')
+    expect(text).not.toContain('回答3')
+    expect(banner()).not.toBeNull()
+    expect(banner().textContent).toContain('已省略中间 2 轮对话（4 条消息）')
+  })
+
+  it('再点一次把剩下的中间轮也补上，横幅退场', () => {
+    render(conversation(7))
+    revealAction().click()
+    flushSync()
+    revealAction().click()
+    flushSync()
+    expect(banner()).toBeNull()
+    expect(visibleGroups()).toEqual([0, 2, 4, 6, 8, 10, 12])
+    expect(document.body.textContent).toContain('问题2')
+  })
+
+  it('逐次放开不会把已经看见的轮次收走', () => {
+    render(conversation(9))
+    let seen = visibleGroups()
+    for (let i = 0; i < 3; i++) {
+      revealAction().click()
+      flushSync()
+      const now = visibleGroups()
+      for (const start of seen) expect(now, `第 ${i + 1} 次点击后`).toContain(start)
+      seen = now
+    }
+    expect(banner()).toBeNull()
+    expect(visibleGroups()).toEqual([0, 2, 4, 6, 8, 10, 12, 14, 16])
+  })
+
+  it('隐藏段只剩一轮时点一次直接放干净（文案说两轮，实际放一轮）', () => {
+    render(conversation(4))
+    expect(visibleGroups()).toEqual([0, 4, 6])
+    revealAction().click()
+    flushSync()
+    expect(banner()).toBeNull()
+    expect(visibleGroups()).toEqual([0, 2, 4, 6])
+  })
+
+  it('先逐次放开几轮，再点「点击显示完整会话历史」也能一次到底', () => {
+    render(conversation(9))
+    revealAction().click()
+    flushSync()
+    expect(visibleGroups()).toEqual([0, 10, 12, 14, 16])
+    expandAction().click()
+    flushSync()
+    expect(banner()).toBeNull()
+    expect(visibleGroups()).toHaveLength(9)
+  })
+
+  it('横幅本身不再是按钮：文案 + 两个动作按钮', () => {
+    render(conversation(6))
+    const fold = banner()
+    expect(fold.tagName).toBe('DIV')
+    // 顺序按要求：原文案 + 「点击显示完整会话历史」在前，新加的「显示最后两轮会话」在后。
+    expect([...fold.querySelectorAll('button')].map(b => b.textContent.trim())).toEqual([
+      '点击显示完整会话历史',
+      '显示最后两轮会话',
+    ])
+  })
+
+  it('逐次放开也不改下标：补进来的轮次仍按原始 messages 下标寻址', () => {
+    render(conversation(7))
+    revealAction().click()
+    flushSync()
+    expect(document.querySelector('.group[data-start-index="6"]')).not.toBeNull()
+    expect(document.querySelector('[data-user-message-index="6"]')).not.toBeNull()
+    expect(document.querySelector('[data-user-message-index="2"]')).toBeNull()
   })
 })

@@ -12,6 +12,7 @@ import {
   turnContaining,
   turnsInSnapshot,
   HISTORY_FOLD_USER_THRESHOLD,
+  HISTORY_FOLD_REVEAL_TURNS,
 } from './message-history-fold.js'
 
 /** 一条问答轮：user 之后跟一条 assistant（可带中间 tool 消息）。 */
@@ -258,6 +259,90 @@ describe('推理中的会话 — 往快照最后一轮里流式追加消息', ()
         },
       ),
       { numRuns: 50 },
+    )
+  })
+})
+
+describe('逐次往回收 —— 「显示最后两轮会话」', () => {
+  it('每点一次只放开隐藏段末端的两轮，横幅仍挂在第一轮后面', () => {
+    const turns = scanTurns(conversation(7))   // 7 轮：隐藏段是中间那四轮（2、4、6、8）
+    expect([...computeHistoryFold(turns).hiddenStarts]).toEqual([2, 4, 6, 8])
+
+    const oneClick = computeHistoryFold(turns, { revealCount: HISTORY_FOLD_REVEAL_TURNS })
+    expect([...oneClick.hiddenStarts]).toEqual([2, 4])
+    expect(oneClick.hiddenTurns).toBe(2)
+    expect(oneClick.hiddenMessages).toBe(4)
+    expect(oneClick.bannerAfterStart).toBe(0)
+
+    const twoClicks = computeHistoryFold(turns, { revealCount: HISTORY_FOLD_REVEAL_TURNS * 2 })
+    expect(twoClicks.collapsed).toBe(false)
+    expect(twoClicks.hiddenStarts.size).toBe(0)
+    expect(twoClicks.bannerAfterStart).toBeNull()
+  })
+
+  it('放开的轮次按原顺序回到可见列表，头一轮和尾窗一直可见', () => {
+    const turns = scanTurns(conversation(7))
+    const fold = computeHistoryFold(turns, { revealCount: HISTORY_FOLD_REVEAL_TURNS })
+    const visible = turns.filter(t => !fold.hiddenStarts.has(t.startIndex)).map(t => t.startIndex)
+    expect(visible).toEqual([0, 6, 8, 10, 12])
+  })
+
+  it('点过头（revealCount 超过隐藏轮数）就整段渲染，横幅退出', () => {
+    const fold = computeHistoryFold(scanTurns(conversation(6)), { revealCount: 99 })
+    expect(fold.collapsed).toBe(false)
+    expect(fold.hiddenStarts.size).toBe(0)
+    expect(fold.bannerAfterStart).toBeNull()
+  })
+
+  it('revealCount 是负数 / NaN / 空值时按 0 处理，默认折叠不变', () => {
+    const turns = scanTurns(conversation(6))
+    for (const value of [-4, NaN, undefined, null]) {
+      const fold = computeHistoryFold(turns, { revealCount: value })
+      expect([...fold.hiddenStarts], `${String(value)}`).toEqual([2, 4, 6])
+    }
+  })
+
+  it('隐藏区只会从末端缩短：放开过的轮次不会被再收回去', () => {
+    const turns = scanTurns(conversation(9))
+    let previous = [...computeHistoryFold(turns).hiddenStarts]
+    for (let clicks = 1; clicks <= 4; clicks++) {
+      const hidden = [...computeHistoryFold(turns, { revealCount: clicks * HISTORY_FOLD_REVEAL_TURNS }).hiddenStarts]
+      expect(hidden.length, `点 ${clicks} 次之后`).toBeLessThanOrEqual(previous.length)
+      // 剩下的仍是上一批的开头一段，而不是从中间挖
+      expect(previous.slice(0, hidden.length), `点 ${clicks} 次之后`).toEqual(hidden)
+      previous = hidden
+    }
+  })
+
+  it('随机：放开多少就少省多少，隐藏区始终是隐藏段的前缀', () => {
+    fc.assert(
+      fc.property(
+        fc.integer({ min: 4, max: 30 }),
+        fc.integer({ min: 0, max: 30 }),
+        (turnCount, clicks) => {
+          const turns = scanTurns(conversation(turnCount))
+          const stretch = turns.slice(1, turns.length - 2)
+          const reveal = clicks * HISTORY_FOLD_REVEAL_TURNS
+          const fold = computeHistoryFold(turns, { revealCount: reveal })
+          const remain = Math.max(stretch.length - Math.min(reveal, stretch.length), 0)
+          const hidden = turns.filter(t => fold.hiddenStarts.has(t.startIndex))
+
+          if (remain === 0) {
+            expect(fold.collapsed).toBe(false)
+            expect(hidden).toHaveLength(0)
+            expect(fold.bannerAfterStart).toBeNull()
+          } else {
+            expect(hidden.map(t => t.startIndex)).toEqual(stretch.slice(0, remain).map(t => t.startIndex))
+            expect(fold.hiddenTurns).toBe(remain)
+            expect(fold.bannerAfterStart).toBe(turns[0].startIndex)
+          }
+          // 头一轮、尾两轮、以及已经放开过的轮次必须一直可见
+          for (const t of [...turns.slice(0, 1), ...turns.slice(-2), ...stretch.slice(remain)]) {
+            expect(fold.hiddenStarts.has(t.startIndex)).toBe(false)
+          }
+        },
+      ),
+      { numRuns: 60 },
     )
   })
 })

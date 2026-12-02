@@ -17,6 +17,8 @@ export const HISTORY_FOLD_USER_THRESHOLD = 3
 export const HISTORY_FOLD_HEAD_TURNS = 1
 /** 折叠时保留结尾几轮问答。 */
 export const HISTORY_FOLD_TAIL_TURNS = 2
+/** 「显示最后两轮会话」一次放开的轮数 —— 跟这条文案里的「两轮」是同一件事。 */
+export const HISTORY_FOLD_REVEAL_TURNS = 2
 
 /**
  * 按 user 消息切轮次：每条 user 消息连同其后的 assistant/tool 消息算一轮；非 user 开头
@@ -96,6 +98,7 @@ function emptyFold() {
 export function computeHistoryFold(turns, options = {}) {
   const {
     expanded = false,
+    revealCount = 0,
     threshold = HISTORY_FOLD_USER_THRESHOLD,
     headTurns = HISTORY_FOLD_HEAD_TURNS,
     tailTurns = HISTORY_FOLD_TAIL_TURNS,
@@ -106,7 +109,14 @@ export function computeHistoryFold(turns, options = {}) {
   // 轮次不够多（用户消息 <= threshold，或刚好等于 head+tail）时没有可省的中间轮次。
   if (list.length <= threshold || list.length <= headTurns + tailTurns) return emptyFold()
 
-  const hidden = list.slice(headTurns, list.length - tailTurns)
+  const stretch = list.slice(headTurns, list.length - tailTurns)
+  if (stretch.length === 0) return emptyFold()
+  // 「显示最后两轮会话」逐次往回收：revealCount 数的是从隐藏段**末端**（离已显示的尾窗最
+  // 近的那几轮）放开的轮数，所以一次多看见紧挨尾窗的两轮，再点一次再往前两轮。放开的只会
+  // 落在隐藏段里，头一轮和尾窗本来就在显示 —— 收多少都不会把已经看见的轮次再收走。
+  const revealed = Math.min(Math.max(Number(revealCount) || 0, 0), stretch.length)
+  const hidden = stretch.slice(0, stretch.length - revealed)
+  // 一路点到底，中间就没有洞了：跟 expanded 一样整段渲染，横幅也随之退出。
   if (hidden.length === 0) return emptyFold()
 
   const fold = emptyFold()
