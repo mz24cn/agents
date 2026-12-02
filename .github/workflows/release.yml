@@ -1,0 +1,114 @@
+name: release
+
+# 打 tag 即发版：git tag -a v0.1.0 -m ... && git push origin v0.1.0
+# 产物除自解压安装脚本外，还有 version / release.tar.gz —— 它们是「已装好的实例」
+# 在线更新要取的两个静态文件（见 runtime/static_release.py），少传一个这条链就断。
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "要发布的 tag（留空则用当前 ref，仅当它本身是 tag 时有效）"
+        required: false
+        type: string
+
+permissions:
+  contents: write          # 建 release + 上传 assets 必需
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  installer:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+
+      - name: Resolve version
+        id: ver
+        run: |
+          tag="${GITHUB_REF#refs/tags/}"
+          if [ "$tag" = "$GITHUB_REF" ]; then
+            tag="${{ github.event.inputs.tag }}"
+          fi
+          if [ -z "$tag" ]; then
+            echo "不是 tag 触发，且没有填写 tag 输入" >&2
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      # web/dist 被 gitignore，checkout 里没有它；没有它安装包就没有 Web UI，
+      # 而在线更新里"前端已构建"这件事正是由 web/dist 的文件来体现的。
+      - name: Build Web UI
+        working-directory: web
+        run: |
+          npm ci
+          npm run build
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # 构建 + 自检：payload 里不能有配置、装完两遍不能动过 ~/.agents_runtime、
+      # version 与 release.tar.gz 必须成对且 sha256 对得上。
+      - name: Build installer
+        run: python3 .github/scripts/build_release.py --version "${{ steps.ver.outputs.tag }}" --formats sh ps1
+
+      - name: Artifact summary
+        run: |
+          {
+            echo "### Agent Service ${{ steps.ver.outputs.tag }}"
+            echo
+            echo '```'
+            cat dist/release/sha256sums.txt
+            echo '```'
+            echo
+            echo '```sh'
+            python3 -c 'import json;print(json.load(open("dist/release/versions.json"))["install_sh"])'
+            echo '```'
+            echo
+            echo '在线更新源（已装实例）：`'$(python3 -c 'import json;print(json.load(open("dist/release/versions.json"))["source"])')'`'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.ver.outputs.tag }}
+          generate_release_notes: true
+          # 漏传任何一个 asset 都会让"在线更新"或"全新安装"其中一条断在半路，
+          # 所以宁可直接失败，也不要发一个看起来成功的半成品 release。
+          fail_on_unmatched_files: true
+          files: |
+            dist/release/agent-service-setup.sh
+            dist/release/agent-service-setup.ps1
+            dist/release/release.tar.gz
+            dist/release/version
+            dist/release/versions.json
+            dist/release/sha256sums.txt
+          body: |
+            安装（Linux/macOS，不含任何模型/工具/agent 配置，全新安装或升级代码均可）：
+
+            ```sh
+            curl -fsSL https://github.com/${{ github.repository }}/releases/latest/download/agent-service-setup.sh | sh
+            ```
+
+            Windows PowerShell：
+
+            ```powershell
+            irm https://github.com/${{ github.repository }}/releases/latest/download/agent-service-setup.ps1 | iex
+            ```
+
+            已经装过的实例**不用重跑安装脚本**：安装时预置的更新源就是本 release，
+            页面上的 `version` + `release.tar.gz` 就是「检查更新 → 立即更新」取的两样东西。
+
+            校验：`sha256sum -c sha256sums.txt`（asset 与本 release 同级）。

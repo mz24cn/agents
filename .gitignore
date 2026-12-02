@@ -40,7 +40,9 @@ web/node_modules/
 web/dist/
 web/.svelte-kit/
 web/.vite/
-web/package-lock.json
+# The lockfile IS tracked: release CI runs `npm ci`, which refuses to install
+# without one, and `web/package.json` pins one dependency to a github: URL —
+# without a lockfile every release would resolve it to whatever HEAD is that day.
 
 # Logs
 *.log
