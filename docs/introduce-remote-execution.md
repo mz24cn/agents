@@ -117,6 +117,40 @@ https://user:password@host:7988/
 >
 > *列表出现第 9 行：隧道环境 `tunnel:8dfd4bfe441d1621`——同一台子端经反向隧道接入母端，无直连地址，绿色圆点表示在线。*
 
+### 3.7 静态发布源：以 `/latest` 结尾的更新源
+
+`SETUP_SOURCE` 通常是另一个环境的 `/v1/setup`（可带 `?token=`），检查更新走 `op=hello`、
+下载走 `op=delta`，**差量由源端算**。但当这个地址以 `/latest` 结尾时——例如
+`https://github.com/<owner>/<repo>/releases/latest`——它后面并没有一个能执行的环境，
+只有静态文件。此时那两个请求换成两个静态文件，其余流程（比较版本 → overlay 覆盖 →
+必要时 execv 重启后端）与动态源完全一致（实现见 `runtime/static_release.py`）：
+
+```
+GET <base>/version          ← op=hello 的等价物：JSON 版本快照
+GET <base>/release.tar.gz   ← op=delta 的等价物：全量 overlay tar（不含任何配置）
+```
+
+每个候选都按「字面静态约定 `<base>/<文件>` → GitHub asset 路径 `<base>/download/<文件>`」
+各试一次：自建 nginx / Pages 镜像按前者，GitHub Releases 按后者（GitHub 只把
+`/releases/latest/download/<asset>` 路由到 CDN），两边都只依赖「同名文件挂在那儿」。
+
+三条刻意的取舍：
+
+- **不带凭据**：URL 里的 `?token=` 与 `user:pass@` 会被剥掉，也不补 `Authorization`——
+  把本机服务 token 发给 github.com 是纯粹的泄露面，公开 asset 本来就不需要鉴权；
+- **先验再落盘**：gzip magic → tarfile 可解析 → 「树像不像 Agent Service」，
+  全过了才交给覆盖步骤；`version` 里声明过 `sha256` 的，下载回来还要比对
+  （发现「asset 挂错 tag」「下到一半」这两类问题）；
+- **配置轴留空即无需更新**：公开发布不带 `models.json` / `mcp_servers.json` /
+  `auth_token.json` 等，`version` 里 `last_config` 为空，界面据此判定「配置无需更新」，
+  已装环境的配置与密钥在更新过程中一律不动。
+
+发布侧要配套产出这四件（`.github/scripts/build_release.py` 一次生成，tag 推送即发布）：
+`agent-service-setup.sh` / `agent-service-setup.ps1`（装新实例）、`release.tar.gz`
+（已装实例升级）、`version` 与 `versions.json`（同一份内容，后者给人点开看）。缺 `version`
+或 `release.tar.gz`，「检查更新」就会失败——构建脚本里的 `check_static_contract` 就是用来
+防止这条链断在半路的。自建镜像只需把同名文件按 `<base>/…` 摆好，指向它即可。
+
 ---
 
 ## 四、配置子端：隧道连接

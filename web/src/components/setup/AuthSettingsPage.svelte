@@ -838,9 +838,10 @@
               <div class="update-controls">
                 <input
                   aria-label="SETUP_SOURCE"
-                  placeholder={t('setupSourcePlaceholder')}
+                  placeholder={t('updateSourcePlaceholder')}
                   bind:value={setupSource}
                   oninput={resetUpdateState}
+                  spellcheck="false"
                 />
                 <button class="btn btn-secondary" type="button" onclick={checkUpdate} disabled={!canCheckUpdate}>
                   {checkingUpdate ? t('checkingUpdate') : t('checkUpdate')}

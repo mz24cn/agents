@@ -393,6 +393,87 @@ class _StubRuntime:
         self._tool_registry = tool_registry
 
 
+def test_release_payload_carries_no_configuration_at_all(tmp_path: Path) -> None:
+    """The public ``curl … | sh`` artifact ships code only: no ~/.agents_runtime file.
+
+    ``.github/scripts/build_release.py`` builds it with ``include_config=False``.
+    The point is not "clean defaults" but "nothing at all": an empty models.json
+    is still a file, and the script's overlay copies every payload config file
+    over the target's, so a defaults-shaped public bundle would wipe the models,
+    tools, MCP servers and agents of anyone who re-ran it on a machine that
+    already had an installation.  Seeding the source with an api_key, an
+    auth_token.json and an env.json also pins the credential leak that follows
+    from packaging a *running* instance instead of a checkout.
+    """
+    project, data, manager = _sample_project(tmp_path)
+    _write(data / "models.json", '[{"model_id": "m", "api_key": "sk-secret"}]\n')
+    _write(data / "auth_token.json", '{"api_key": "as-ours-secret"}\n')
+    _write(data / "env.json", '{"AGENTS_URL": "http://live.host:7988/"}\n')
+    _write(data / "agents" / "a1.json", '{"agent_id": "a1", "name": "one"}\n')
+
+    payload = manager._build_setup_payload(
+        project_root=str(project),
+        data_dir=str(data),
+        runtime=None,
+        prompt_template_manager=None,
+        agent_manager=None,
+        include_project=True,
+        include_env=True,
+        include_config=False,
+    )
+    names = _tar_names(payload)
+
+    assert not [name for name in names if name.startswith("agents_runtime/")]
+    # Code and the built frontend still ship.
+    assert "app/app.py" in names
+    assert "app/runtime/server.py" in names
+    assert "app/web/dist/index.html" in names
+
+
+def test_config_free_bundle_leaves_an_existing_installation_alone(tmp_path: Path) -> None:
+    """Unpacking that payload over a live ~/.agents_runtime must touch nothing."""
+    project, data, manager = _sample_project(tmp_path)
+    _write(data / "models.json", '[{"model_id": "m", "api_key": "sk-secret"}]\n')
+
+    payload = manager._build_setup_payload(
+        project_root=str(project),
+        data_dir=str(data),
+        runtime=None,
+        prompt_template_manager=None,
+        agent_manager=None,
+        include_project=True,
+        include_env=True,
+        include_config=False,
+    )
+
+    installed = _extract_config_tree(payload, tmp_path / "install")
+    # Not even the directory is materialised, so the script's config overlay
+    # step is a no-op on the target.
+    assert not installed.exists()
+
+
+def test_manifest_records_that_the_bundle_is_config_free(tmp_path: Path) -> None:
+    """The one post-hoc answer to "was this bundle built config-free?".
+
+    ``manifest.json`` sits at the payload root and is never installed, so the
+    flag costs nothing and stays inspectable in CI.
+    """
+    project, data, manager = _sample_project(tmp_path)
+    common = dict(project_root=str(project), data_dir=str(data), runtime=None,
+                  prompt_template_manager=None, agent_manager=None,
+                  include_project=True, include_env=False)
+
+    def manifest(payload: bytes) -> dict:
+        with tarfile.open(fileobj=io.BytesIO(payload), mode="r:gz") as archive:
+            for member in archive.getmembers():
+                if member.name.lstrip("./") == "manifest.json":
+                    return json.loads(archive.extractfile(member).read().decode("utf-8"))
+        raise AssertionError("manifest.json is not in the payload")
+
+    assert manifest(manager._build_setup_payload(**common))["config"] is True
+    assert manifest(manager._build_setup_payload(**common, include_config=False))["config"] is False
+
+
 def _payload_mtime(payload: bytes, arcname: str) -> float:
     with tarfile.open(fileobj=io.BytesIO(payload), mode="r:gz") as archive:
         for member in archive.getmembers():

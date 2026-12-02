@@ -345,9 +345,16 @@ class EnvManager:
         agent_manager: object | None = None,
         include_project: bool = True,
         include_env: bool = False,
+        include_config: bool = True,
         script_format: str = "sh",
     ) -> bytes:
-        """生成可通过 ``curl ... | sh`` 或 ``irm ... | iex`` 执行的自解压安装脚本。"""
+        """生成可通过 ``curl ... | sh`` 或 ``irm ... | iex`` 执行的自解压安装脚本。
+
+        ``include_config=False`` 用于公开发布的安装包：payload 里完全不出现
+        ``agents_runtime`` 配置文件。这不是"把配置清空"，而是"什么都不写"——
+        空 models.json 同样会覆盖目标机上用户已有的配置，而什么都不带时，
+        重跑安装脚本只升级代码，永不动 ``~/.agents_runtime``。
+        """
         payload = self._build_setup_payload(
             project_root=project_root,
             data_dir=data_dir,
@@ -356,6 +363,7 @@ class EnvManager:
             agent_manager=agent_manager,
             include_project=include_project,
             include_env=include_env,
+            include_config=include_config,
         )
         encoded = "\n".join(textwrap.wrap(base64.b64encode(payload).decode("ascii"), 76))
         fmt = script_format.lower().strip()
@@ -418,8 +426,16 @@ class EnvManager:
         frontend_since: float,
         backend_since: float,
         config_since: float,
+        include_config: bool = True,
     ) -> bytes | None:
-        """Build a minimal tar.gz delta using independent version thresholds."""
+        """Build a minimal tar.gz delta using independent version thresholds.
+
+        ``include_config=False`` skips the whole ``agents_runtime/`` tree: a
+        public release bundle (``.github/scripts/build_release.py``) must not
+        carry anyone's models / MCP servers / agents / tokens.  Passing huge
+        thresholds is not a substitute — the config lives in DATA_DIR, which on
+        a build host is a *live* installation.
+        """
         project_root = os.path.realpath(project_root)
         data_dir = os.path.realpath(data_dir)
         web_dist_real = os.path.realpath(os.path.join(project_root, "web", "dist"))
@@ -476,7 +492,7 @@ class EnvManager:
                 collected[arcname] = fpath
 
         # Runtime configuration files use their own independent threshold.
-        for filename in CONFIG_FILENAMES:
+        for filename in (CONFIG_FILENAMES if include_config else ()):
             fpath = os.path.join(data_dir, filename)
             try:
                 if (os.path.isfile(fpath) and not os.path.islink(fpath)
@@ -485,8 +501,8 @@ class EnvManager:
             except OSError:
                 continue
 
-        agents_dir = os.path.join(data_dir, "agents")
-        if os.path.isdir(agents_dir):
+        agents_dir = os.path.join(data_dir, "agents") if include_config else ""
+        if agents_dir and os.path.isdir(agents_dir):
             for dirpath, dirnames, filenames in os.walk(agents_dir):
                 dirnames[:] = [d for d in dirnames if not os.path.islink(os.path.join(dirpath, d))]
                 for filename in filenames:
@@ -553,7 +569,8 @@ class EnvManager:
 
     def _build_setup_payload(self, *, project_root: str, data_dir: str, runtime: object | None,
                              prompt_template_manager: object | None, agent_manager: object | None,
-                             include_project: bool, include_env: bool) -> bytes:
+                             include_project: bool, include_env: bool,
+                             include_config: bool = True) -> bytes:
         project_root = os.path.realpath(project_root)
         data_dir = os.path.realpath(data_dir)
         with tempfile.TemporaryDirectory(prefix="agent_setup_") as tmpdir:
@@ -568,10 +585,15 @@ class EnvManager:
                 cfg_dir, data_dir=data_dir, project_root=project_root,
                 runtime=runtime, prompt_template_manager=prompt_template_manager,
                 agent_manager=agent_manager, include_env=include_env,
+                include_config=include_config,
             )
             self._dump_json(os.path.join(payload_root, "manifest.json"), {
                 "name": "agent-service-setup", "version": 1,
-                "generated_at": datetime.datetime.utcnow().isoformat() + "Z",
+                "config": bool(include_config),
+                # Same UTC-naive + "Z" text as before; utcnow() is deprecated (and
+                # will be removed), while 3.7 has no datetime.UTC alias.
+                "generated_at": datetime.datetime.now(
+                    datetime.timezone.utc).replace(tzinfo=None).isoformat() + "Z",
             })
             bio = BytesIO()
             with tarfile.open(fileobj=bio, mode="w:gz") as tar:
@@ -636,7 +658,16 @@ class EnvManager:
     def _write_runtime_configs(self, cfg_dir: str, *, data_dir: str, project_root: str, runtime: object | None,
                                prompt_template_manager: object | None,
                                agent_manager: object | None,
-                               include_env: bool = False) -> None:
+                               include_env: bool = False,
+                               include_config: bool = True) -> None:
+        if not include_config:
+            # Public/release bundle: emit *nothing* under agents_runtime rather
+            # than empty placeholders.  An empty models.json is still a file,
+            # and the script's config overlay copies every payload config file
+            # over the target's -- so a "clean defaults" bundle would silently
+            # wipe the models/tools/MCP/agents of anyone who re-ran it on a
+            # machine that already had an installation.
+            return
         if include_env:
             self._dump_json(os.path.join(cfg_dir, "env.json"), self.read(), self._env_path)
         auth_path = os.path.join(data_dir, "auth_token.json")

@@ -41,6 +41,9 @@ from typing import Optional
 from runtime.auth_manager import COOKIE_NAME
 from runtime.common import atomic_write_text, get_workspace
 from runtime.remote_env_manager import auth_headers, basic_auth_header, normalize_setup_url
+# Only to recognise a static release source (…/releases/latest): a release host is
+# where the installer came from, not a parent environment to dial.
+from runtime.static_release import is_static_release_source
 from runtime.tunnel_protocol import (
     CAP_REQ_CHUNK_ID,
     CAP_RESP_CHUNK_ID,
@@ -382,6 +385,14 @@ class TunnelClient:
         raw = str(env.get("SETUP_SOURCE", "") or "").strip()
         if not raw:
             return (enabled, "", "", "", "SETUP_SOURCE 未配置（母环境地址）")
+        if is_static_release_source(raw):
+            # A release-host URL (…/releases/latest) is just where the installer
+            # came from: there is no live parent behind it to dial. Refusing here
+            # beats a retry loop against github.com's /v1/tunnel/ws.
+            return (enabled, "", "", "",
+                    "SETUP_SOURCE 是静态发布源（以 /latest 结尾，如 GitHub Releases）："
+                    "它只是安装包的位置，没有可拨号的母环境；隧道需要在线环境的 "
+                    "/v1/setup 地址")
         try:
             norm = normalize_setup_url(raw)
         except ValueError as exc:

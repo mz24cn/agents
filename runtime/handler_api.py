@@ -59,6 +59,14 @@ from runtime.remote_env_manager import (
     url_credentials,
 )
 from runtime.skill_manager import SkillManager
+from runtime.static_release import (
+    StaticReleaseError,
+    fetch_release_package,
+    fetch_release_snapshot,
+    is_static_release_source,
+    static_release_base,
+    static_update_is_current,
+)
 from runtime.tunnel_protocol import is_tunnel_env_id
 
 
@@ -1805,6 +1813,10 @@ class HandlerApiMixin:
         所以由后端自行请求源的 ``/v1/setup?op=hello``，并一并返回本环境
         的本地版本，前端直接做版本比较。错误契约与远程环境 hello 一致：
         400 ``source_auth``（源端拒绝授权）/ 502 ``source_unreachable``。
+
+        源地址以 ``/latest`` 结尾时视为**静态发布源**（GitHub Releases 那类），
+        没有服务端可以问 ``op=hello``：换成读一个静态文件 ``<base>/version``
+        （见 :mod:`runtime.static_release`），返回的 remote 快照字段不变。
         """
         if self.command != "GET":
             self._send_json_error(405, "op=source-hello requires GET")
@@ -1813,27 +1825,34 @@ class HandlerApiMixin:
         if not source:
             self._send_json_error(400, "Missing required field: source")
             return
-        try:
-            hello_url = build_setup_request_url(source, {"op": "hello"})
-        except ValueError as exc:
-            self._send_json_error(400, f"Invalid source URL: {exc}")
-            return
-        try:
-            hello = self._setup_hello_probe(hello_url)
-        except _SetupHelloAuthError:
-            self._send_json_response(400, {
-                "error": "source_auth",
-                "message": "Update source rejected the check: it has authorization "
-                           "enabled. Re-save it with its full setup link "
-                           "(with ?token=...).",
-            })
-            return
-        except Exception as exc:
-            self._send_json_response(502, {
-                "error": "source_unreachable",
-                "message": f"Cannot reach update source: {exc}",
-            })
-            return
+        if is_static_release_source(source):
+            # 静态发布源（…/releases/latest）：op=hello 换成取一个静态文件
+            # <base>/version，其余（返回 remote + local）完全一致。
+            hello = self._static_release_probe(source)
+            if hello is None:
+                return
+        else:
+            try:
+                hello_url = build_setup_request_url(source, {"op": "hello"})
+            except ValueError as exc:
+                self._send_json_error(400, f"Invalid source URL: {exc}")
+                return
+            try:
+                hello = self._setup_hello_probe(hello_url)
+            except _SetupHelloAuthError:
+                self._send_json_response(400, {
+                    "error": "source_auth",
+                    "message": "Update source rejected the check: it has authorization "
+                               "enabled. Re-save it with its full setup link "
+                               "(with ?token=...).",
+                })
+                return
+            except Exception as exc:
+                self._send_json_response(502, {
+                    "error": "source_unreachable",
+                    "message": f"Cannot reach update source: {exc}",
+                })
+                return
         local = dict(self._local_setup_versions())
         # 与 op=hello 相同的推理状态字段，让检查更新的 UI 一次请求拿全
         # 版本基线与推理占用。
@@ -1848,7 +1867,11 @@ class HandlerApiMixin:
         })
 
     def _handle_setup_update(self) -> None:
-        """Download a remote setup delta and apply it to the local environment."""
+        """Download a remote setup delta and apply it to the local environment.
+
+        以 ``/latest`` 结尾的源走静态发布路径（见 :meth:`_apply_static_release_update`）：
+        服务端算不了差量，那两个请求换成 ``<base>/version`` 与 ``<base>/release.tar.gz``。
+        """
         source = str(self._get_query_param("source", "")).strip()
         frontend_build = str(self._get_query_param("frontend_build", "")).strip()
         backend_build = str(self._get_query_param("backend_build", "")).strip()
@@ -1877,6 +1900,14 @@ class HandlerApiMixin:
         # Atomically block new inference requests while checking/applying update.
         update_lock = self._acquire_update_slot()
         if update_lock is None:
+            return
+
+        if is_static_release_source(source):
+            # 静态发布源（…/releases/latest）：op=delta 换成下载一个静态文件
+            # <base>/release.tar.gz（全量、不含配置），之后走的还是同一套
+            # overlay 覆盖 + 需要时 execv 重启。
+            self._apply_static_release_update(
+                source, frontend_build, backend_build, last_config, update_lock)
             return
 
         def release_update_lock() -> None:
@@ -1953,6 +1984,62 @@ class HandlerApiMixin:
 
         self._apply_setup_delta(tar_data, update_lock)
 
+    def _static_release_probe(self, source: str) -> "dict | None":
+        """读静态发布源的版本文件（``op=hello`` 的静态等价物）。
+
+        读不到时已经回好 502 并返回 None —— 静态站不会拒绝授权，所以这里没有
+        ``source_auth`` 那条分支，只有「找不到 version 文件」。
+        """
+        try:
+            return fetch_release_snapshot(static_release_base(source))
+        except StaticReleaseError as exc:
+            self._send_json_response(502, {
+                "error": "source_unreachable",
+                "message": f"Cannot read the static release source: {exc}",
+            })
+            return None
+
+    def _apply_static_release_update(self, source: str, frontend_build: str,
+                                     backend_build: str, last_config: str,
+                                     update_lock) -> None:
+        """从静态发布源做一次全量覆盖更新（``op=update`` 的静态路径）。
+
+        两个请求都落到静态文件上：``<base>/version`` 给版本快照，
+        ``<base>/release.tar.gz`` 给全量 overlay 包（不含任何配置）。包在盖到
+        任何文件之前先整体验证（gzip magic、tar 可解析、树像不像 Agent Service），
+        本环境的 token / URL 凭据也永远不会发给静态站。
+        """
+        def release_update_lock() -> None:
+            with update_lock:
+                self.server.update_in_progress = False
+
+        snapshot = self._static_release_probe(source)
+        if snapshot is None:
+            release_update_lock()
+            return
+        if static_update_is_current(snapshot,
+                                    frontend_build=frontend_build,
+                                    backend_build=backend_build,
+                                    last_config=last_config):
+            release_update_lock()
+            self._send_json_response(200, {
+                "updated": False,
+                "restart_backend": False,
+                "reason": "already_latest",
+                "remote": snapshot_from_hello(snapshot),
+            })
+            return
+        try:
+            tar_data = fetch_release_package(static_release_base(source), snapshot)
+        except StaticReleaseError as exc:
+            release_update_lock()
+            self._send_json_response(502, {
+                "error": "source_unreachable",
+                "message": f"Cannot download the release package: {exc}",
+            })
+            return
+        logger.info("静态发布源 %s：更新包 %d 字节，开始覆盖", source, len(tar_data))
+        self._apply_setup_delta(tar_data, update_lock)
 
     def _acquire_update_slot(self):
         """Atomically block new inference while checking/applying an update.

@@ -95,6 +95,10 @@ const translations = {
     buildBackend: '后端',
     buildConfig: '配置',
     setupSourcePlaceholder: 'SETUP_SOURCE',
+    // 「检查更新」这一栏既接受在线母环境的 /v1/setup，也接受静态发布源
+    // （以 /latest 结尾，如 GitHub Releases）：后者取的是 version / release.tar.gz
+    // 两个静态文件，见 runtime/static_release.py。
+    updateSourcePlaceholder: 'http://host:7988/v1/setup?token=… 或 https://github.com/<owner>/<repo>/releases/latest',
     checkUpdate: '检查更新',
     checkingUpdate: '检查中...',
     applyUpdate: '更新',
@@ -947,6 +951,10 @@ const translations = {
     buildBackend: 'Backend',
     buildConfig: 'Config',
     setupSourcePlaceholder: 'SETUP_SOURCE',
+    // Accepts a live parent's /v1/setup as well as a static release source
+    // (anything ending in /latest, e.g. GitHub Releases), which serves the
+    // version / release.tar.gz pair — see runtime/static_release.py.
+    updateSourcePlaceholder: 'http://host:7988/v1/setup?token=… or https://github.com/<owner>/<repo>/releases/latest',
     checkUpdate: 'Check for updates',
     checkingUpdate: 'Checking...',
     applyUpdate: 'Update',
