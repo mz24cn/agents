@@ -61,6 +61,26 @@
 
 ---
 
+## ⚡ 快速安装（Install）
+
+安装（Linux/macOS，不含任何模型/工具/agent 配置，全新安装或升级代码均可）：
+
+```sh
+curl -fsSL https://github.com/mz24cn/agents/releases/latest/download/agent-service-setup.sh | sh
+```
+
+Windows PowerShell：
+
+```powershell
+irm https://github.com/mz24cn/agents/releases/latest/download/agent-service-setup.ps1 | iex
+```
+
+代码装进当前目录（`agents/` 与 `start-agent-service.sh` / `stop-agent-service.sh`），数据在 `~/.agents_runtime`；装完后台拉起服务，默认 `http://0.0.0.0:7988`，模型/工具/agent 都在 Web UI 里配——安装包里一样都不带。同一条命令重跑就是升级代码，已有配置一概不动。
+
+已经装过的实例**不用重跑安装脚本**：安装时更新源被预置成 `https://github.com/mz24cn/agents/releases/latest`，页面上「检查更新 → 立即更新」直接读这个 release 的 `versions.json`（有没有新版）与 `release.tar.gz`（升级包），不需要任何在线服务在跑。校验：`sha256sum -c sha256sums.txt`。机制见 [静态发布源](docs/introduce-remote-execution.md#37-静态发布源以-latest-结尾的更新源)。
+
+---
+
 ## 📚 章节索引（README_zh.md）
 
 [特性](README_zh.md#特性) · [架构](README_zh.md#架构) · [快速开始](README_zh.md#快速开始) · [HTTP API 接口](README_zh.md#http-api-接口) · [Web UI 管理控制台](README_zh.md#web-ui-管理控制台) · [功能示例](README_zh.md#功能示例) · [数据持久化](README_zh.md#数据持久化) · [环境要求](README_zh.md#环境要求) · [背景与动机](README_zh.md#背景与动机) · [开源协议](README_zh.md#开源协议)
