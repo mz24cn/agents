@@ -11,6 +11,9 @@
 
   let { model = null, onSuccess, onCancel } = $props()
 
+  // 表单只在 SetupPage 的互斥分支里挂载，换编辑对象必然先卸载重建 → 取 props 初始值是有意的
+  // （改成 $derived 反而会在 props 变化时冲掉用户正在编辑的内容）。
+  // svelte-ignore state_referenced_locally
   const _init = model ?? {}
   const originalModelId = _init.model_id ?? ''  // 保存原始ID用于API调用
   const isEdit = originalModelId !== ''  // 有原始ID才是编辑模式，复制时model_id为空算创建
@@ -417,11 +420,9 @@
   .btn-back:disabled { opacity: 0.5; cursor: not-allowed; }
   .form-error { background: var(--danger); color: #fff; padding: 8px 12px; border-radius: 6px; margin-bottom: 16px; font-size: 0.9rem; }
   .form-group { margin-bottom: 14px; display: flex; flex-direction: column; }
-  .form-row { display: flex; gap: 16px; }
-  .form-row .form-group { flex: 1; }
   label { margin-bottom: 4px; font-size: 0.9rem; color: var(--text-secondary); }
   .required { color: var(--danger); }
-  input, select, textarea { padding: 8px 10px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg-secondary); color: var(--text); font-size: 0.9rem; font-family: inherit; }
+  input { padding: 8px 10px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg-secondary); color: var(--text); font-size: 0.9rem; font-family: inherit; }
   input:disabled { opacity: 0.6; cursor: not-allowed; }
   .secret-input { position: relative; display: flex; }
   .secret-input input { width: 100%; box-sizing: border-box; padding-right: 42px; }
@@ -433,7 +434,6 @@
   .radio-group { display: flex; gap: 20px; }
   .radio-item { display: flex; align-items: center; gap: 6px; font-size: 0.9rem; color: var(--text); cursor: pointer; }
   .radio-item input[type="radio"] { padding: 0; border: none; background: none; width: auto; cursor: pointer; }
-  textarea { resize: vertical; font-family: monospace; }
    .field-error { color: var(--danger); font-size: 0.8rem; margin-top: 2px; }
    .field-hint { color: var(--text-secondary); font-size: 0.8rem; margin-top: 2px; font-style: italic; }
   .form-actions { display: flex; justify-content: flex-end; gap: 12px; margin-top: 16px; }

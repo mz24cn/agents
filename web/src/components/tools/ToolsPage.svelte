@@ -291,21 +291,4 @@
   .server-labels { margin-left: auto; }
   
   /* 滚动条样式：默认隐藏，悬停时显示 */
-  .page-content::-webkit-scrollbar {
-    width: 8px;
-  }
-  .page-content::-webkit-scrollbar-track {
-    background: transparent;
-  }
-  .page-content::-webkit-scrollbar-thumb {
-    background: transparent;
-    border-radius: 4px;
-    transition: background 0.2s;
-  }
-  .page-content:hover::-webkit-scrollbar-thumb {
-    background: var(--border);
-  }
-  .page-content:hover::-webkit-scrollbar-thumb:hover {
-    background: var(--text-secondary);
-  }
 </style>

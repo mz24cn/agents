@@ -7,9 +7,17 @@
 
   let { tool, onSuccess, onCancel } = $props()
 
+  // 同 ToolForm：表单只在 SetupPage 的互斥分支里挂载，换对象必然卸载重建，取 props 初始值是有意的。
+  // svelte-ignore state_referenced_locally
   let name = $state(tool.name ?? '')
+  // 同 ToolForm：表单只在 SetupPage 的互斥分支里挂载，换对象必然卸载重建，取 props 初始值是有意的。
+  // svelte-ignore state_referenced_locally
   let description = $state(tool.description ?? '')
+  // 同 ToolForm：表单只在 SetupPage 的互斥分支里挂载，换对象必然卸载重建，取 props 初始值是有意的。
+  // svelte-ignore state_referenced_locally
   let parametersText = $state(tool.parameters ? JSON.stringify(tool.parameters, null, 2) : '')
+  // 同 ToolForm：表单只在 SetupPage 的互斥分支里挂载，换对象必然卸载重建，取 props 初始值是有意的。
+  // svelte-ignore state_referenced_locally
   let labelsText = $state((tool.labels ?? []).join(', '))
   let submitError = $state('')
   let submitting = $state(false)

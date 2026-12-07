@@ -36,10 +36,6 @@ const ATTENTION_STATUSES = new Set([...DONE_UNREAD_STATUSES, CLIENT_TOOL_STATUS]
 /** 还在跑、不接受任何"已结束"覆盖的状态。 */
 const IN_FLIGHT_STATUSES = new Set(['streaming', CLIENT_TOOL_STATUS])
 
-export function isDoneUnread(status) {
-  return DONE_UNREAD_STATUSES.has(status)
-}
-
 /** 该状态是否代表"这一代推理已经结束"（done_*），用于终态标题回填。 */
 export function isTerminalStatus(status) {
   return DONE_UNREAD_STATUSES.has(status)
@@ -207,10 +203,6 @@ export function projectRow(row, facts) {
   if (Array.isArray(facts.labels)) out.labels = facts.labels
   if (facts.status) out._status = facts.status
   return out
-}
-
-export function projectRows(rows, factsById) {
-  return (rows || []).map(row => projectRow(row, factsById?.get(row?.session_id)))
 }
 
 /**

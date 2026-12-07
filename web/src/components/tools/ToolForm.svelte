@@ -8,8 +8,15 @@
 
   let { tool = null, mcpServer = null, onSuccess, onCancel } = $props()
 
+  // 「按打开时的那份 tool 建表单」是有意为之：SetupPage 把这些表单挂在互斥的
+  // {#if activeTab === 'tool-edit'} 分支里，换编辑对象必然先离开该分支、表单被卸载重建，
+  // 不存在「实例复用、数据还是上一个」的串数据路径。所以这里要的就是 props 的初始值 ——
+  // 改成 $derived 反而会让 props 变化时把用户正在编辑的内容冲掉。
+  // svelte-ignore state_referenced_locally
   const _init = tool ?? {}
+  // svelte-ignore state_referenced_locally
   const isEdit = tool !== null
+  // svelte-ignore state_referenced_locally
   const isMcpEdit = mcpServer !== null || (_init.mcpServerConfig !== undefined && _init.mcpServerConfig !== null)
 
   let tool_type = $state(isMcpEdit ? 'mcp' : (_init.tool_type ?? 'function'))
@@ -31,7 +38,9 @@
   }, null, 2)
 
   // For edit mode, show the full mcpServers wrapper to match registration format
+  // svelte-ignore state_referenced_locally
   const _mcpServerName = mcpServer?.serverName ?? _init.mcpServerName ?? 'myServer'
+  // svelte-ignore state_referenced_locally
   const _mcpServerConfig = mcpServer?.config ?? _init.mcpServerConfig ?? {}
   let mcp_config_text = $state(isMcpEdit ? JSON.stringify({ mcpServers: { [_mcpServerName]: _mcpServerConfig } }, null, 2) : '')
 
@@ -130,20 +139,19 @@
         const serverName = mcpServer?.serverName ?? _init.mcpServerName ?? configuredNames[0]
         // Include labels at the top level for persistence in mcp_servers.json
         config.labels = { [serverName]: parsedLabels }
-        let resp
         if (isMcpEdit && serverName) {
           // Test has passed — now delete old and create new.
           const oldConfig = _mcpServerConfig
           await mcpServers.delete(serverName)
           try {
-            resp = await tools.createMcp(config)
+            await tools.createMcp(config)
           } catch (createErr) {
             // Rollback: restore old config so the server isn't lost
             try { await mcpServers.restore(serverName, oldConfig) } catch { /* best-effort */ }
             throw createErr
           }
         } else {
-          resp = await tools.createMcp(config)
+          await tools.createMcp(config)
         }
         // Labels are now persisted at the top level in mcp_servers.json (server-level labels),
         // no longer pushed down to individual tools.
@@ -334,7 +342,7 @@
   .form-group { margin-bottom: 14px; display: flex; flex-direction: column; }
   label { margin-bottom: 4px; font-size: 0.9rem; color: var(--text-secondary); }
   .required { color: var(--danger); }
-  input, select, textarea { padding: 8px 10px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg-secondary); color: var(--text); font-size: 0.9rem; font-family: inherit; }
+  input, textarea { padding: 8px 10px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg-secondary); color: var(--text); font-size: 0.9rem; font-family: inherit; }
   input:disabled { opacity: 0.6; cursor: not-allowed; }
   .radio-label { font-size: 0.9rem; color: var(--text-secondary); margin-bottom: 6px; }
   .radio-group { display: flex; gap: 20px; flex-wrap: wrap; }

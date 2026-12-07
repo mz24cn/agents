@@ -254,6 +254,11 @@
     let sawUnavailable = false
     while (Date.now() < deadline) {
       try {
+        // FE-07 判定后**保留**裸 fetch：这条轮询把「任何非 2xx」都当作「后端还没起来」
+        // （sawUnavailable），靠这个信号决定何时 reload。换成 apiFetch 后 401 会先弹登录框
+        // 并等用户回应，轮询就被卡住 —— 而后端刚换上新凭据时答 401 恰恰说明它已经活了。
+        // 同一页面的 build.info()（/v1/setup?op=hello）走 api.js，因为那条要的是数据、
+        // 不是这个「在不在」的信号。
         const response = await fetch(`/v1/setup?op=hello&_=${Date.now()}`, { cache: 'no-store' })
         if (response.ok) {
           const data = await response.json()
@@ -1325,24 +1330,6 @@
   }
   .warning {
     color: var(--warning);
-  }
-
-  .page-content::-webkit-scrollbar {
-    width: 8px;
-  }
-  .page-content::-webkit-scrollbar-track {
-    background: transparent;
-  }
-  .page-content::-webkit-scrollbar-thumb {
-    background: transparent;
-    border-radius: 4px;
-    transition: background 0.2s;
-  }
-  .page-content:hover::-webkit-scrollbar-thumb {
-    background: var(--border);
-  }
-  .page-content:hover::-webkit-scrollbar-thumb:hover {
-    background: var(--text-secondary);
   }
 
   @media (max-width: 980px) {

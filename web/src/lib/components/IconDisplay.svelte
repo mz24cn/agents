@@ -69,6 +69,8 @@
     
     // 全部由 emoji 相关字符组成（Emoji、修饰符、变体选择器、零宽连接符等）
     // 长度放宽到 32 以支持多字符 emoji 序列（如 👨‍👩‍👧‍👦 等 ZWJ 序列可达 11 个码点）
+    // 同上：ZWJ / 变体选择器 / keycap 组合符是 emoji 序列的一部分，故意留在字符类里。
+    // eslint-disable-next-line no-misleading-character-class
     if (val.length <= 32 && /^[\p{Emoji}\p{Emoji_Modifier}\p{Emoji_Component}\p{Emoji_Presentation}\u200D\uFE0F\u20E3]+$/u.test(val)) return true
     
     return false
@@ -137,8 +139,8 @@
       class="{className} {loaded ? 'loaded' : 'loading'} {error ? 'error' : ''}"
       {style}
       loading={lazy ? 'lazy' : 'eager'}
-      on:load={handleLoad}
-      on:error={handleError}
+      onload={handleLoad}
+      onerror={handleError}
     />
   {:else if processed.isEmoji}
     <span 

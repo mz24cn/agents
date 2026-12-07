@@ -146,8 +146,6 @@
   .agent-list { display: flex; flex-direction: column; gap: 12px; }
   .agent-card { display: flex; justify-content: space-between; align-items: stretch; padding: 14px 16px; background: var(--bg); border: 1px solid var(--border); border-radius: 8px; }
   .agent-avatar { width: 56px; height: 56px; flex-shrink: 0; margin-right: 16px; border-radius: 8px; overflow: hidden; display: flex; align-items: center; justify-content: center; background: var(--bg-secondary); }
-  .agent-avatar img { width: 100%; height: 100%; object-fit: cover; }
-  .avatar-emoji { font-size: 2rem; line-height: 1; }
   .agent-info { flex: 1; min-width: 0; display: flex; flex-direction: column; justify-content: center; }
   .agent-name-row { display: flex; align-items: center; justify-content: space-between; margin-bottom: 4px; gap: 8px; }
   .agent-name { font-weight: 600; color: var(--text); font-size: 0.95rem; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -158,21 +156,4 @@
   .agent-timestamp { font-size: 0.75rem; color: var(--text-secondary); opacity: 0.7; }
   .agent-actions { display: flex; align-items: center; gap: 8px; margin-left: 16px; flex-shrink: 0; }
 
-  .page-content::-webkit-scrollbar {
-    width: 8px;
-  }
-  .page-content::-webkit-scrollbar-track {
-    background: transparent;
-  }
-  .page-content::-webkit-scrollbar-thumb {
-    background: transparent;
-    border-radius: 4px;
-    transition: background 0.2s;
-  }
-  .page-content:hover::-webkit-scrollbar-thumb {
-    background: var(--border);
-  }
-  .page-content:hover::-webkit-scrollbar-thumb:hover {
-    background: var(--text-secondary);
-  }
 </style>

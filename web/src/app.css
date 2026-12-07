@@ -146,3 +146,18 @@ body {
     display: flex;
   }
 }
+
+/* 管理页共用：.page-content 滚动条（审计 D2 去重） */
+/* 这五条规则原先在 6 个管理页的 <style> 里逐字节重复了一遍。`.page-content` 只被这 6 个页面
+   使用（grep 核对：定义者与使用者集合完全相同），所以上收到全局层不会波及别的组件。
+   按钮类（.btn-sm/.btn-secondary/.btn-danger/.error-msg）没有一起上收：EnvPage 与
+   AuthSettingsPage 的取值不同，上收会改变那两个页面的外观 —— 见审计报告 §8 D1。 */
+.page-content::-webkit-scrollbar { width: 8px; }
+.page-content::-webkit-scrollbar-track { background: transparent; }
+.page-content::-webkit-scrollbar-thumb {
+  background: transparent;
+  border-radius: 4px;
+  transition: background 0.2s;
+}
+.page-content:hover::-webkit-scrollbar-thumb { background: var(--border); }
+.page-content:hover::-webkit-scrollbar-thumb:hover { background: var(--text-secondary); }

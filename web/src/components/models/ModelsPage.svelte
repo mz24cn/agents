@@ -54,6 +54,15 @@
     }
   }
 
+  // 「disabled」是一个纯前端的人为约定：标签里写上它，表示这个端点其实调不通/已经
+  // 废弃（后端并不会因为这个名字停用模型，注册表里它照样存在）。列表把这种行整行置灰
+  // 示意「不可用」，但操作按钮不参与置灰 —— 编辑/复制/删除照旧可用，否则没法把它
+  // 改回来或删掉。匹配时 trim + 忽略大小写，容忍「Disabled」这类手滑。
+  const DISABLED_LABEL = 'disabled'
+  function isDisabledModel(model) {
+    return (model?.labels ?? []).some((label) => String(label).trim().toLowerCase() === DISABLED_LABEL)
+  }
+
   function handleDeleteCancel() { deleteTarget = null }
 
   let mounted = $state(false)
@@ -97,13 +106,14 @@
         </thead>
         <tbody>
           {#each modelList as m (m.model_id)}
-            <tr>
+            {@const disabledRow = isDisabledModel(m)}
+            <tr class:disabled-row={disabledRow} title={disabledRow ? t('modelDisabledRowHint') : undefined}>
               <td class="nowrap">{m.model_id}</td>
               <td class="nowrap">{m.model_name}</td>
               <td class="ellipsis">{m.api_base}</td>
               <td class="nowrap">{m.api_protocol}</td>
               <td class="labels-cell"><div class="labels-wrap">{#each m.labels ?? [] as label}<span class="label-tag">{label}</span>{/each}</div></td>
-              <td class="nowrap">
+              <td class="nowrap actions-cell">
                 <span class="btn-group">
                   <button class="btn btn-sm" onclick={() => handleEditClick(m)}>{t('edit')}</button>
                   <button class="btn btn-sm btn-secondary" onclick={() => handleCopyClick(m)}>{t('copyModel')}</button>
@@ -154,10 +164,12 @@
   .btn-group { display: inline-flex; gap: 8px; }
   .labels-wrap { display: flex; flex-wrap: wrap; gap: 4px; }
 
+  /* 标签含 "disabled" 的行（见脚本里的 isDisabledModel）：整行置灰，示意这个模型实际
+     调不通。置灰只作用在内容单元格上 —— .actions-cell 不参与，所以编辑/复制/删除的颜色
+     与可点性完全不变（置灰的是"这个端点还能用吗"，不是"你还能不能操作这行"）。
+     标签胶囊单独抹成灰色：默认的绿色描边会反过来暗示"这个模型是好的"。 */
+  .disabled-row td:not(.actions-cell) { opacity: 0.45; }
+  .disabled-row .label-tag { border-color: var(--text-secondary); color: var(--text-secondary); }
+
   /* 滚动条样式 */
-  .page-content::-webkit-scrollbar { width: 8px; }
-  .page-content::-webkit-scrollbar-track { background: transparent; }
-  .page-content::-webkit-scrollbar-thumb { background: transparent; border-radius: 4px; transition: background 0.2s; }
-  .page-content:hover::-webkit-scrollbar-thumb { background: var(--border); }
-  .page-content:hover::-webkit-scrollbar-thumb:hover { background: var(--text-secondary); }
 </style>

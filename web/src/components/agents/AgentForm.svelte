@@ -9,6 +9,9 @@
 
   let { agent = null, onSuccess, onCancel } = $props()
 
+  // 表单只在 SetupPage 的互斥分支里挂载，换编辑对象必然先卸载重建 → 取 props 初始值是有意的
+  // （改成 $derived 反而会在 props 变化时冲掉用户正在编辑的内容）。
+  // svelte-ignore state_referenced_locally
   const _init = agent ?? {}
   const originalAgentId = _init.agent_id ?? ''  // 保存原始ID用于API调用
   const isEdit = originalAgentId !== ''  // 有原始ID才是编辑模式，复制时agent_id为空算创建
@@ -198,13 +201,16 @@
     <span class="field-hint">{t('modelEnvPlaceholderHint')}</span>
   </div>
 
-  <div class="form-group">
-    <label>{t('tools')}</label>
+  <!-- ToolSelector 是一组复选框，不是单个控件，<label> 没法指向它（编译器也报
+       label_has_associated_control）。改成 group + aria-labelledby：读屏能把整组读出来。 -->
+  <div class="form-group" role="group" aria-labelledby="agent-tools-label">
+    <span id="agent-tools-label" class="field-caption">{t('tools')}</span>
     <ToolSelector bind:selectedToolIds />
   </div>
 
-  <div class="form-group">
-    <label>{t('agentTemplateId')}</label>
+  <!-- 同理：模板选择器是复合组件，标题用 group 关联而不是裸 <label>。 -->
+  <div class="form-group" role="group" aria-labelledby="agent-template-label">
+    <span id="agent-template-label" class="field-caption">{t('agentTemplateId')}</span>
     <div class="template-selector-wrapper">
       <PromptTemplateSelector bind:selectedTemplateId={templateId} />
     </div>
@@ -258,7 +264,8 @@
   .btn-back:disabled { opacity: 0.5; cursor: not-allowed; }
   .form-error { background: var(--danger); color: #fff; padding: 8px 12px; border-radius: 6px; margin-bottom: 16px; font-size: 0.9rem; }
   .form-group { margin-bottom: 14px; display: flex; flex-direction: column; }
-  label { margin-bottom: 4px; font-size: 0.9rem; color: var(--text-secondary); }
+  label, .field-caption { margin-bottom: 4px; font-size: 0.9rem; color: var(--text-secondary); }
+  .field-caption { display: block; }
   .required { color: var(--danger); }
   input, textarea, select { padding: 8px 10px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg-secondary); color: var(--text); font-size: 0.9rem; font-family: inherit; }
   textarea { resize: vertical; }
@@ -276,8 +283,6 @@
     overflow-y: auto;
     background: var(--bg-secondary);
   }
-  .json-editor:has(textarea:disabled) { opacity: 0.6; }
-  .json-editor:has(textarea:disabled)::after { content: ''; position: absolute; inset: 0; cursor: not-allowed; }
   input:disabled, textarea:disabled, select:disabled { opacity: 0.6; cursor: not-allowed; }
   .form-actions { display: flex; justify-content: flex-end; gap: 12px; margin-top: 16px; }
   .btn { padding: 8px 20px; border-radius: 6px; border: none; cursor: pointer; font-size: 0.9rem; }
