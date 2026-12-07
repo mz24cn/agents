@@ -1,12 +1,16 @@
 <script>
   import { extractPlaceholders, replacePlaceholders } from '../../lib/placeholder.js'
   import { marked } from 'marked'
+  import { sanitizeHtml } from '../../lib/sanitize.js'
   import { t } from '../../lib/i18n.svelte.js'
 
   /**
    * onApply(finalText, mode) — mode: 'system' | 'user'
    * getResolved() — 供外部（顶栏按钮）调用，返回当前填充后的文本
    */
+  // onApply 目前没有被调用：外层（顶栏按钮）通过 bind:this + getResolved() 取结果。
+  // 保留解构是为了不破坏 ChatPage 的 prop 约定（apply 路径要落地，从这条接线开始）。
+  // eslint-disable-next-line no-unused-vars -- 有意保留的 prop 契约（见上）
   let { template, onApply } = $props()
 
   let values = $state({})
@@ -28,10 +32,16 @@
       html = escaped.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
     }
     // Step 3: replace tokens with styled mark elements
+    /* eslint-disable no-control-regex -- \x00 就是占位符哨兵本身，规则在这里是误报 */
     html = html
       .replace(/\x00PH_START\x00/g, '<mark class="ph">')
       .replace(/\x00PH_END\x00/g, '</mark>')
-    return html
+    /* eslint-enable no-control-regex */
+    // Step 4: 统一消毒（审计 FE-03）。prompt 模板正文来自后端（可由用户/模型写入），
+    // marked 默认放行原始 HTML，产物又要经 {@html} 注入 DOM —— 以前这里绕过了
+    // 聊天/文件预览共用的消毒层，现在统一走 lib/sanitize.js。
+    // 注：占位符名只可能是 \w+（Step 1 的正则保证），注入的 <mark> 不含用户文本。
+    return sanitizeHtml(html)
   })
 
   export function getResolved() {
@@ -45,6 +55,7 @@
 
 <div class="placeholder-inputs">
   <div class="preview-section">
+    <!-- eslint-disable-next-line svelte/no-at-html-tags --><!-- 已核实消毒/构造：previewHtml() 末尾 return sanitizeHtml(html)（DOMPurify）；随后插入的 <mark> 由 \x00PH_*\x00 哨兵替换产生，哨兵名只可能是 \w+ -->
     <div class="preview-content">{@html previewHtml()}</div>
   </div>
 

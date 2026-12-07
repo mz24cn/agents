@@ -9,6 +9,8 @@
 
   let { tool, onCancel } = $props()
 
+  // 调用测试页同理：每次进入 tool-test 分支都是新实例，骨架按打开时的 tool 生成一次。
+  // svelte-ignore state_referenced_locally
   let argsJson = $state(buildCallTestSkeleton(tool))
   let running = $state(false)
   // base64 自动编码/解码：与模型调用工具一致（路径->base64 入参，长 base64 结果->本地文件路径）
@@ -81,13 +83,15 @@
 
   <div class="form-group">
     <div class="field-label-row">
-      <label class="field-label">{t('toolTestArgs')}</label>
+      <!-- 参数编辑框是 JsonEditor：给它一个 id，标题用 for 关联过去，
+           读屏聚焦到编辑器时能报出「调用参数」。 -->
+      <label class="field-label" for="tool-test-args">{t('toolTestArgs')}</label>
       <label class="b64-toggle" title={t('toolTestBase64AutoHint')}>
         <input type="checkbox" bind:checked={base64Auto} disabled={running} />
         {t('toolTestBase64Auto')}
       </label>
     </div>
-    <JsonEditor bind:value={argsJson} autoResize maxHeightVh={40} disabled={running} />
+    <JsonEditor id="tool-test-args" bind:value={argsJson} autoResize maxHeightVh={40} disabled={running} />
     <span class="hint">{t('toolTestWorkspaceHint')}</span>
   </div>
 
@@ -114,6 +118,7 @@
         {#if outcome.error}
           <pre class="result-error"><code>{outcome.error}</code></pre>
         {:else if renderedResult?.html}
+          <!-- eslint-disable-next-line svelte/no-at-html-tags --><!-- 已核实消毒/构造：renderedResult.html 只来自 highlight(pretty, 'json')：先 escapeHtml -->
           <pre><code>{@html renderedResult.html}</code></pre>
         {:else}
           <pre><code>{renderedResult?.text ?? ''}</code></pre>

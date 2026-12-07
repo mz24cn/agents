@@ -225,7 +225,7 @@ const CSHARP_RULES = [
   { pattern: /\/\/[^\n]*/g, className: 'hl-comment' },
   { pattern: /\/\*[\s\S]*?\*\//g, className: 'hl-comment' },
   // Attributes
-  { pattern: /\[[\w,\s\.]+\]/g, className: 'hl-decorator' },
+  { pattern: /\[[\w,\s.]+\]/g, className: 'hl-decorator' },
   // Keywords
   {
     pattern: /\b(abstract|as|base|bool|break|byte|case|catch|char|checked|class|const|continue|decimal|default|delegate|do|double|else|enum|event|explicit|extern|false|finally|fixed|float|for|foreach|goto|if|implicit|in|int|interface|internal|is|lock|long|namespace|new|null|object|operator|out|override|params|private|protected|public|readonly|ref|return|sbyte|sealed|short|sizeof|stackalloc|static|string|struct|switch|this|throw|true|try|typeof|uint|ulong|unchecked|unsafe|ushort|using|var|virtual|void|volatile|while|async|await|yield|dynamic|nameof|when|and|or|not|init|record|with|required|file|scoped)\b/g,
@@ -445,48 +445,71 @@ function renderHighlighted(code, matches) {
   return result
 }
 
-function highlightJson(code, options = {}) {
-  const escaped = escapeHtml(code)
+/**
+ * Computes the highlight matches for JSON text.
+ * String values long enough to be collapsed carry a ready-made `html` fold
+ * (see renderJsonStringValue); every other match is a plain span.
+ * @param {string} code     Raw JSON text (unescaped)
+ * @param {object}  options
+ * @param {boolean} [options.collapseLongStrings]  Pass false to keep long values inline
+ * @param {number}  [options.jsonPreviewColumns]   Width used to size the collapsed preview
+ * @param {boolean} [options.perLine]
+ *   Per-line rendering (file preview). A folded value normally absorbs the newline and the
+ *   indentation that follow it, which keeps a single-block <pre> free of blank rows; when
+ *   the output is split into one row per source line that absorption would move the next
+ *   line's indent into this line and shift its line number. With perLine, every match —
+ *   fold included — stays inside its own source line.
+ * @returns {{className: string, end: number, html?: string, start: number, text: string}[]}
+ */
+export function highlightJsonMatches(code, options = {}) {
   const collapseLongStrings = options.collapseLongStrings !== false
+  const perLine = options.perLine === true
   const previewColumns = Number.isFinite(options.jsonPreviewColumns) ? options.jsonPreviewColumns : null
 
+  const matches = []
+  const stringPattern = /"(?:[^"\\]|\\.)*"/g
+  let m
+
+  while ((m = stringPattern.exec(code)) !== null) {
+    const rawToken = m[0]
+    const start = m.index
+    const end = start + rawToken.length
+    const isKey = findNextNonWhitespaceChar(code, end) === ':'
+    const previousNonWhitespaceChar = findPreviousNonWhitespaceChar(code, start)
+    const isJsonStringValue = !isKey && (previousNonWhitespaceChar === ':' || previousNonWhitespaceChar === '[' || previousNonWhitespaceChar === ',')
+    const className = isKey ? 'hl-key' : 'hl-string'
+    const trailingComma = isJsonStringValue ? readInlineTrailingComma(code, end) : ''
+    const linePrefixLength = getLinePrefixLength(code, start)
+    const previewLimit = previewColumns == null
+      ? JSON_LONG_STRING_FALLBACK_LIMIT
+      : Math.max(JSON_PREVIEW_MIN_CHARS, Math.floor(previewColumns - linePrefixLength - JSON_PREVIEW_RESERVED_CHARS))
+    const html = isJsonStringValue
+      ? renderJsonStringValue(rawToken, collapseLongStrings, trailingComma, previewLimit)
+      : null
+    const afterComma = end + trailingComma.length
+    const followingIndent = html && !perLine
+      ? (trailingComma ? readFollowingIndentAfterComma(code, afterComma) : readFollowingIndentBeforeClose(code, end))
+      : ''
+    const matchEnd = html ? afterComma + followingIndent.length : end
+
+    matches.push({ start, end: matchEnd, text: code.slice(start, matchEnd), className, html })
+  }
+
+  for (const rule of JSON_RULES.slice(2)) {
+    rule.pattern.lastIndex = 0
+    while ((m = rule.pattern.exec(code)) !== null) {
+      matches.push({ start: m.index, end: m.index + m[0].length, text: m[0], className: rule.className })
+    }
+  }
+
+  return matches
+}
+
+function highlightJson(code, options = {}) {
+  const escaped = escapeHtml(code)
+
   try {
-    const matches = []
-    const stringPattern = /"(?:[^"\\]|\\.)*"/g
-    let m
-
-    while ((m = stringPattern.exec(code)) !== null) {
-      const rawToken = m[0]
-      const start = m.index
-      const end = start + rawToken.length
-      const isKey = findNextNonWhitespaceChar(code, end) === ':'
-      const previousNonWhitespaceChar = findPreviousNonWhitespaceChar(code, start)
-      const isJsonStringValue = !isKey && (previousNonWhitespaceChar === ':' || previousNonWhitespaceChar === '[' || previousNonWhitespaceChar === ',')
-      const className = isKey ? 'hl-key' : 'hl-string'
-      const trailingComma = isJsonStringValue ? readInlineTrailingComma(code, end) : ''
-      const linePrefixLength = getLinePrefixLength(code, start)
-      const previewLimit = previewColumns == null
-        ? JSON_LONG_STRING_FALLBACK_LIMIT
-        : Math.max(JSON_PREVIEW_MIN_CHARS, Math.floor(previewColumns - linePrefixLength - JSON_PREVIEW_RESERVED_CHARS))
-      const html = isJsonStringValue
-        ? renderJsonStringValue(rawToken, collapseLongStrings, trailingComma, previewLimit)
-        : null
-      const afterComma = end + trailingComma.length
-      const followingIndent = html
-        ? (trailingComma ? readFollowingIndentAfterComma(code, afterComma) : readFollowingIndentBeforeClose(code, end))
-        : ''
-      const matchEnd = html ? afterComma + followingIndent.length : end
-
-      matches.push({ start, end: matchEnd, text: code.slice(start, matchEnd), className, html })
-    }
-
-    for (const rule of JSON_RULES.slice(2)) {
-      rule.pattern.lastIndex = 0
-      while ((m = rule.pattern.exec(code)) !== null) {
-        matches.push({ start: m.index, end: m.index + m[0].length, text: m[0], className: rule.className })
-      }
-    }
-
+    const matches = highlightJsonMatches(code, options)
     if (matches.length === 0) return escaped
     return renderHighlighted(code, matches)
   } catch {
@@ -596,15 +619,21 @@ export function highlight(code, lang, options = {}) {
  * they cover, so each line remains valid standalone HTML.
  * @param {string} code   Raw code text (unescaped)
  * @param {string} lang   Language identifier
+ * @param {object} options Language options (JSON: collapseLongStrings / jsonPreviewColumns)
  * @returns {string[]}    One highlighted HTML string per source line
  */
-export function highlightByLines(code, lang) {
+export function highlightByLines(code, lang, options = {}) {
   if (typeof code !== 'string') return []
   const normalizedLang = String(lang || '').toLowerCase()
 
   let matches
   if (normalizedLang === 'python' || normalizedLang === 'py') {
     matches = highlightPythonMatches(code)
+  } else if (normalizedLang === 'json') {
+    // JSON must go through its own matcher: that is the one that turns long string
+    // values into <details> folds. perLine keeps every match (fold included) inside
+    // its own source line, which is what the row-per-line gutter needs to stay aligned.
+    matches = highlightJsonMatches(code, { ...options, perLine: true })
   } else if (RULES[normalizedLang]) {
     // Generic languages: collect matches the same way highlight() does
     matches = []
@@ -650,7 +679,16 @@ export function highlightByLines(code, lang) {
       const mStart = Math.max(match.start, lineStart)
       const mEnd = Math.min(match.end, lineEnd)
       if (mStart > pos) html += escapeHtml(code.slice(pos, mStart))
-      html += `<span class="${match.className}">${escapeHtml(code.slice(mStart, mEnd))}</span>`
+      // A fold is built for one whole string value. With perLine matching it always sits
+      // on a single source line, so it can be emitted verbatim and the row grows (or,
+      // while closed, contributes nothing) instead of breaking the line/grid alignment.
+      // Should a fold ever straddle a line break, fall back to plain spans so no tag is
+      // left unclosed on either side.
+      if (match.html && match.start >= lineStart && match.end <= lineEnd) {
+        html += match.html
+      } else {
+        html += `<span class="${match.className}">${escapeHtml(code.slice(mStart, mEnd))}</span>`
+      }
       pos = mEnd
     }
     if (pos < lineEnd) html += escapeHtml(code.slice(pos, lineEnd))

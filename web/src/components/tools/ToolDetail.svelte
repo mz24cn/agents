@@ -50,6 +50,7 @@
     </div>
     <div class="detail-row">
       <span class="detail-label">Parameters (JSON Schema)</span>
+      <!-- eslint-disable-next-line svelte/no-at-html-tags --><!-- 已核实消毒/构造：parametersHighlighted = highlight(parametersJson, 'json')：先 escapeHtml -->
       <pre class="detail-json"><code>{@html parametersHighlighted}</code></pre>
     </div>
     {#if tool.tool_type === 'function' && tool.function_file_path}

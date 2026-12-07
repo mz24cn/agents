@@ -233,6 +233,7 @@
               onmouseenter={() => startHoverPreview(index)}
               onmouseleave={() => stopHoverPreview(index)}
             >
+              <!-- eslint-disable-next-line svelte/no-at-html-tags --><!-- 已核实消毒/构造：highlightArgs() → highlight(pretty, 'json')：先 escapeHtml 再上色 -->
               <pre><code>{@html highlightArgs(tc.arguments ?? tc)}</code></pre>
             </span>
           {/if}
@@ -251,6 +252,7 @@
             >
               {#if renderedResult.html}
                 <span class="detail-lang">{renderedResult.lang}</span>
+                <!-- eslint-disable-next-line svelte/no-at-html-tags --><!-- 已核实消毒/构造：renderResult() 的 html 只来自 highlight(...)（先 escapeHtml），markdown 分支走另一条 <MarkdownRenderer> -->
                 <pre><code>{@html renderedResult.html}</code></pre>
               {:else if renderedResult.markdown}
                 <MarkdownRenderer content={renderedResult.markdown} />
@@ -266,6 +268,7 @@
     {#each toolCalls as tc}
       <div class="tool-call">
         {t('callingTool', { name: tc.name ?? t('unknownTool') })}
+        <!-- eslint-disable-next-line svelte/no-at-html-tags --><!-- 已核实消毒/构造：highlightArgs() → highlight(pretty, 'json')：先 escapeHtml 再上色 -->
         <pre><code>{@html highlightArgs(tc.arguments ?? tc)}</code></pre>
       </div>
     {/each}

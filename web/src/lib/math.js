@@ -17,10 +17,12 @@
  *   $...$       行内（保守启发式：内容须含反斜杠命令，避免 $100 金额误判）
  */
 
-const KATEX_JS = 'https://cdn.jsdelivr.net/npm/katex@latest/dist/katex.min.js'
-const KATEX_CSS = 'https://cdn.jsdelivr.net/npm/katex@latest/dist/katex.min.css'
+import { loadCdnCss, loadCdnScript } from './cdn-loader.js'
 
-let katexPromise = null
+// 版本固定（不是 @latest）：CDN 内容可复现，升级需显式改这两行。
+const KATEX_JS = 'https://cdn.jsdelivr.net/npm/katex@0.19.1/dist/katex.min.js'
+const KATEX_CSS = 'https://cdn.jsdelivr.net/npm/katex@0.19.1/dist/katex.min.css'
+
 const renderCache = new Map() // (mode + 源码) -> 渲染后的 HTML
 
 function b64encode(s) {
@@ -133,44 +135,20 @@ export function extractMath(src) {
       return `\u0000C${codes.length - 1}\u0000`
     })
     let text = extractFromMasked(masked)
+    // \u0000 是行内代码掩码哨兵本身，no-control-regex 在这里是误报
+    // eslint-disable-next-line no-control-regex
     text = text.replace(/\u0000C(\d+)\u0000/g, (_, i) => codes[+i])
     outLines.push(...text.split('\n'))
   }
   return outLines.join('\n')
 }
 
-function ensureKatexCss() {
-  if (document.querySelector('link[data-katex-css]')) return
-  const link = document.createElement('link')
-  link.rel = 'stylesheet'
-  link.href = KATEX_CSS
-  link.dataset.katexCss = '1'
-  document.head.appendChild(link)
-}
-
-/** 按需加载 KaTeX（UMD → window.katex），模块级缓存，失败可重试 */
+/** 按需加载 KaTeX（UMD → window.katex）：单次 + 并发去重 + 失败可重试见 lib/cdn-loader.js */
 function loadKatex() {
-  if (!katexPromise) {
-    ensureKatexCss()
-    katexPromise = new Promise((resolve, reject) => {
-      if (window.katex) {
-        resolve(window.katex)
-        return
-      }
-      const script = document.createElement('script')
-      script.src = KATEX_JS
-      script.onload = () => (window.katex ? resolve(window.katex) : reject(new Error('katex global missing')))
-      script.onerror = () => {
-        script.remove()
-        reject(new Error('Failed to load ' + KATEX_JS))
-      }
-      document.head.appendChild(script)
-    }).catch((err) => {
-      katexPromise = null // 允许下次重试
-      throw err
-    })
-  }
-  return katexPromise
+  // CSS 与脚本是两条独立通道（HEAD 里 ensureKatexCss 就是这个语义）：样式没到也让公式
+  // 渲染出来（源码兜底可读），所以 fire-and-forget，不把 CSS 失败升级成整个数学功能失败。
+  loadCdnCss(KATEX_CSS).catch(() => {})
+  return loadCdnScript(KATEX_JS, { global: 'katex' })
 }
 
 /**

@@ -16,17 +16,13 @@ import { t } from './i18n.svelte.js'
 import { copyToClipboard } from './clipboard.js'
 import { extractMath, renderMathElements } from './math.js'
 import { extractMermaidFences, renderMermaidElements } from './mermaid.js'
+import { sanitizeHtml } from './sanitize.js'
 
-/**
- * 简易 HTML 消毒：marked 默认放行原始 HTML，而产物会经 {@html} 注入 DOM。
- * 聊天内容来自模型、文件预览内容来自磁盘，两者都需要这层防护。
- */
-export function sanitizeHtml(html) {
-  return html
-    .replace(/<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi, '')
-    .replace(/\bon\w+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
-    .replace(/javascript\s*:/gi, 'about:blank')
-}
+// sanitizeHtml 来自 lib/sanitize.js（DOMPurify 窄包装）。审计 FE-03 / FE-04：
+// 旧正则会把正文里的 once=true、online=1、on_error=1 等普通文本连同 on…= 一起删掉
+// （静默篡改用户可见内容），又挡不住 <svg onload=>、<iframe>、<base>、<style>、
+// data: 导航等向量。这里再导出，保持既有调用方与测试的 import 路径不变。
+export { sanitizeHtml }
 
 /**
  * 构建共享的 marked.Renderer。

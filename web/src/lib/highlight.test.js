@@ -4,7 +4,7 @@
  */
 import { describe, it, expect } from 'vitest'
 import * as fc from 'fast-check'
-import { highlight, highlightByLines, escapeHtml } from './highlight.js'
+import { highlight, highlightByLines } from './highlight.js'
 
 // ---------------------------------------------------------------------------
 // Property Tests
@@ -310,5 +310,90 @@ describe('highlightByLines() unit tests', () => {
     expect(highlightByLines('a<b', 'ruby')).toEqual(['a&lt;b'])
     expect(highlightByLines('', 'python')).toEqual([''])
     expect(highlightByLines(null, 'python')).toEqual([])
+  })
+})
+
+// 文件预览（WorkspaceFileManager）走的是 highlightByLines()。曾经预览里“长 JSON 值折叠”
+// 消失，是因为这条路径没有走 highlightJson 的匹配器；而它又必须保持“一行源码 = 一行”，
+// 否则行号会错位。下面这组用例把两头同时钉住：折叠要在，且绝不能越过本行行尾。
+describe('highlightByLines() unit tests — JSON long-value folds', () => {
+  const stripTags = (s) => s.replace(/<[^>]*>/g, '')
+  const unescape = (s) => s
+    .replace(/&quot;/g, '"')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&#92;/g, '\\')
+    .replace(/&amp;/g, '&')
+
+  it('folds a long string value inside its own line', () => {
+    const lines = highlightByLines(JSON.stringify({ text: 'x'.repeat(101), next: true }, null, 2), 'json')
+    expect(lines).toHaveLength(4)
+    expect(lines[1].startsWith('  <span class="hl-key">&quot;text&quot;</span>: <details class="hl-json-expand"><summary')).toBe(true)
+    expect(lines[1]).toContain('&quot;'.concat('x'.repeat(90), '…&quot;</span>'))
+    expect(lines[1]).toContain('<span class="hl-json-expand-full">'.concat('x'.repeat(101), '</span>'))
+    expect(lines[1].endsWith('</details>')).toBe(true)
+    // 行尾逗号留在折叠里，和 highlight() 一致
+    expect(lines[1].indexOf(',', lines[1].indexOf('hl-json-string-preview'))).toBeLessThan(lines[1].indexOf('</summary>'))
+  })
+
+  it('never lets a fold reach into the next source line', () => {
+    const lines = highlightByLines(JSON.stringify({ text: 'x'.repeat(101), next: true }, null, 2), 'json')
+    // 折叠吞掉尾随换行就会把下一行的缩进搬走 → 行号与源码错位
+    expect(lines[2]).toBe('  <span class="hl-key">&quot;next&quot;</span>: <span class="hl-boolean">true</span>')
+    expect(lines[3]).toBe('}')
+    const tailOnly = highlightByLines(JSON.stringify({ text: 'x'.repeat(101) }, null, 2), 'json')
+    expect(tailOnly[1].endsWith('</details>')).toBe(true)
+    expect(tailOnly[2]).toBe('}')
+  })
+
+  it('folds each long string element of an array on its own line', () => {
+    const lines = highlightByLines(JSON.stringify(['x'.repeat(101), 'y'.repeat(101)], null, 2), 'json')
+    expect(lines).toHaveLength(4)
+    expect(lines[1].startsWith('  <details class="hl-json-expand">')).toBe(true)
+    expect(lines[2].startsWith('  <details class="hl-json-expand">')).toBe(true)
+    expect(lines[3]).toBe(']')
+    expect((lines.join('\n').match(/<details class="hl-json-expand">/g) || [])).toHaveLength(2)
+  })
+
+  it('keeps every line standalone valid html with one fold at most per source line', () => {
+    const code = JSON.stringify({ a: 'x'.repeat(101), arr: ['y'.repeat(101), 'z'.repeat(101)], n: 3, b: false }, null, 2)
+    const lines = highlightByLines(code, 'json')
+    expect(lines).toHaveLength(code.split('\n').length)
+    for (const line of lines) {
+      expect((line.match(/<details\b/g) || []).length).toBe((line.match(/<\/details>/g) || []).length)
+      expect((line.match(/<summary\b/g) || []).length).toBe((line.match(/<\/summary>/g) || []).length)
+      expect((line.match(/<span\b/g) || []).length).toBe((line.match(/<\/span>/g) || []).length)
+      expect(line).not.toContain('\n')
+    }
+  })
+
+  it('honours collapseLongStrings: false for editor-style output', () => {
+    const code = JSON.stringify({ text: 'x'.repeat(101) }, null, 2)
+    const lines = highlightByLines(code, 'json', { collapseLongStrings: false })
+    expect(lines.join('\n')).not.toContain('hl-json-expand')
+    expect(lines[1]).toContain(`<span class="hl-string">&quot;${'x'.repeat(101)}&quot;</span>`)
+  })
+
+  it('leaves text untouched on lines without folds', () => {
+    const code = '{\n  "a": 1,\n  "b": "short",\n  "c": [true, false, null]\n}'
+    expect(highlightByLines(code, 'json').map(l => unescape(stripTags(l))).join('\n')).toBe(code)
+  })
+
+  it('does not fold when the value is not a valid JSON string literal', () => {
+    // 未闭合的引号把 token 拖到下一行：只能按行裁切成普通 span，不能生成折叠
+    const code = '{\n  "a": "unclosed\nstill",\n  "b": 1\n}'
+    const lines = highlightByLines(code, 'json')
+    expect(lines).toHaveLength(5)
+    expect(lines.join('\n')).not.toContain('hl-json-expand')
+    expect(lines[1]).toContain('<span class="hl-string">&quot;unclosed</span>')
+    expect(lines[1].endsWith('</span>')).toBe(true)
+    for (const line of lines) {
+      expect((line.match(/<span\b/g) || []).length).toBe((line.match(/<\/span>/g) || []).length)
+    }
+  })
+
+  it('keeps json colouring identical to the rule-based path when nothing is folded', () => {
+    const code = '{"key": "value", "n": 1.5e3, "t": true, "z": null}'
+    expect(highlightByLines(code, 'json')).toEqual([highlight(code, 'json')])
   })
 })

@@ -21,6 +21,7 @@
 </script>
 
 <div class="markdown-content md-view" bind:this={markdownContainer}>
+  <!-- eslint-disable-next-line svelte/no-at-html-tags --><!-- 已核实消毒/构造：输入 = renderMarkdown(content)：lib/markdown.js 里 marked 产物统一过 sanitizeHtml（DOMPurify 白名单），见 lib/sanitize.test.js -->
   {@html html}
 </div>
 

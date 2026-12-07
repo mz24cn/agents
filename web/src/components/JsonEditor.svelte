@@ -39,11 +39,15 @@
 </script>
 
 <div class="json-editor" class:valid={isValid === true} class:invalid={isValid === false}>
+  <!-- eslint-disable svelte/no-at-html-tags --><!-- 已核实消毒/构造：highlighted = highlight(value, 'json')：
+       lib/highlight.js 对每段文本先 escapeHtml 再包 <span>，不产出原始 HTML。
+       这里用成对的 disable/enable，因为 {@html} 在 <pre> 里换行会多出可见空行。 -->
   <pre
     class="json-highlight"
     aria-hidden="true"
     style="transform: translate({-scrollLeft}px, {-scrollTop}px)"
   ><code>{@html highlighted || ''}<br /></code></pre>
+  <!-- eslint-enable svelte/no-at-html-tags -->
   <textarea
     {id}
     {disabled}

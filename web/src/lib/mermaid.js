@@ -14,9 +14,10 @@
  * 仅处理已闭合的围栏（流式未闭合时交给 marked 按普通代码块展示，闭合后自然升级渲染）。
  */
 
+import { loadCdnScript } from './cdn-loader.js'
+
 const MERMAID_JS = 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js'
 
-let mermaidPromise = null
 let renderId = 0
 const renderCache = new Map() // 源码 -> SVG 字符串
 
@@ -72,28 +73,9 @@ export function extractMermaidFences(src) {
   )
 }
 
-/** 按需加载 mermaid（UMD → window.mermaid），模块级缓存，失败可重试 */
+/** 按需加载 mermaid（UMD → window.mermaid）：单次 + 并发去重 + 失败可重试见 lib/cdn-loader.js */
 function loadMermaid() {
-  if (!mermaidPromise) {
-    mermaidPromise = new Promise((resolve, reject) => {
-      if (window.mermaid) {
-        resolve(window.mermaid)
-        return
-      }
-      const script = document.createElement('script')
-      script.src = MERMAID_JS
-      script.onload = () => (window.mermaid ? resolve(window.mermaid) : reject(new Error('mermaid global missing')))
-      script.onerror = () => {
-        script.remove()
-        reject(new Error('Failed to load ' + MERMAID_JS))
-      }
-      document.head.appendChild(script)
-    }).catch((err) => {
-      mermaidPromise = null // 允许下次重试
-      throw err
-    })
-  }
-  return mermaidPromise
+  return loadCdnScript(MERMAID_JS, { global: 'mermaid' })
 }
 
 // ---------------------------------------------------------------------------
