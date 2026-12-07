@@ -44,15 +44,14 @@ logger = logging.getLogger("runtime.builtin_tools")
 if sys.platform != "win32":
     import fcntl
 
-from runtime.common import SYSTEM_ENCODING
 # SWE-bench-Live: a shell tool's own deadline has to sit inside the
 # runtime's tool-execution guard, and a call the guard abandons has to
 # be reaped rather than left running.
 from runtime.runtime import (
     _get_default_command_exec_timeout,
-    register_tool_abort_hook,
 )
 from runtime.common import (
+    SYSTEM_ENCODING,
     set_request_context,
     get_request_context,
     get_workspace,
@@ -571,36 +570,27 @@ class _FileJournalManager:
             return self._skipped("no_session_dir")
         return {"journal_id": self.journal_id, "turn_key": self.turn_key, "session_id": self.session_id}
 
-    def ensure_baseline(self, tool_name: str, file_path: str) -> dict:
-        if self.disabled:
-            return self._skipped("disabled")
-        if not self.session_dir or not self.manifest_path or not self.journal_dir or not self.lock_path:
-            return self._skipped("no_session_dir")
-        try:
-            resolved_path = _validate_path(self.workspace, file_path)
-            rel_path = _journal_path_label(self.workspace, resolved_path)
-            with _ManifestLock(self.lock_path):
-                manifest = self._load_manifest()
-                manifest["status"] = "active"
-                manifest["finalized"] = False
-                manifest.pop("finalized_at", None)
-                manifest.pop("finalize_errors", None)
-                files = manifest.setdefault("files", {})
-                entry = files.get(rel_path)
-                if entry is None:
-                    entry = {"path": rel_path, "tools": []}
-                    files[rel_path] = entry
-                if tool_name not in entry.setdefault("tools", []):
-                    entry["tools"].append(tool_name)
-                if "baseline" not in entry:
-                    entry["baseline"] = self._baseline_ref(resolved_path, rel_path)
-                self._save_manifest(manifest)
-            return self.response_metadata()
-        except Exception as exc:
-            logger.warning("File journal baseline failed for %s: %s", file_path, exc)
-            return {"error": "JournalFailed", "message": "Could not save baseline before modifying file"}
+    def _with_manifest_entry(self, tool_name: str, file_path: str, mutate,
+                             log_label: str, failure_message: str) -> dict:
+        """把同一个文件条目登记/刷新进 manifest，并原子写回（报告 §4 R1）。
 
-    def record_after(self, tool_name: str, file_path: str) -> dict:
+        ``ensure_baseline`` 与 ``record_after`` 原本各自把「前置守卫 → 加锁 → 读
+        manifest → 置 ``status/finalized``、清 ``finalized_at/finalize_errors`` →
+        取/建 entry → 追加 tool 名 → 写回」逐字写了一遍（约 15 行 × 2），只有最后
+        「这一站对 entry 做什么」和失败文案不同。所以共同部分留在这里，差异留在各
+        自的 ``mutate(entry, resolved_path, rel_path)`` 里：
+
+          * baseline：只在 ``baseline`` 缺失时写 ``self._baseline_ref(...)``（已
+            有过 baseline 就不覆盖 —— 一个文件在同一轮里被改多次，基线始终是
+            第一次那份）；
+          * after：``baseline`` 缺失时补一个 ``{"exists": False}``（文件是这一轮
+            里新建的），然后**无条件**刷新 ``entry["after"]``（快照 = 当前状态）。
+
+        两处原本等价但写法不同的一点：baseline 侧用 ``files.get`` + ``if None:
+        建`` ，after 侧用 ``files.setdefault`` —— 语义相同（只在缺失时建），合并成
+        ``setdefault``。守卫顺序、锁、异常→日志→``JournalFailed`` 的映射（以及两
+        个各自的原文案）都不变；成功时返回的都是 ``response_metadata()``。
+        """
         if self.disabled:
             return self._skipped("disabled")
         if not self.session_dir or not self.manifest_path or not self.journal_dir or not self.lock_path:
@@ -618,14 +608,39 @@ class _FileJournalManager:
                 entry = files.setdefault(rel_path, {"path": rel_path, "tools": []})
                 if tool_name not in entry.setdefault("tools", []):
                     entry["tools"].append(tool_name)
-                if "baseline" not in entry:
-                    entry["baseline"] = {"exists": False}
-                entry["after"] = _blob_ref_from_state(_capture_file_state(resolved_path), self.journal_dir, rel_path, "after")
+                mutate(entry, resolved_path, rel_path)
                 self._save_manifest(manifest)
             return self.response_metadata()
         except Exception as exc:
-            logger.warning("File journal after snapshot failed for %s: %s", file_path, exc)
-            return {"error": "JournalFailed", "message": "Could not save after snapshot"}
+            logger.warning("File journal %s failed for %s: %s", log_label, file_path, exc)
+            return {"error": "JournalFailed", "message": failure_message}
+
+    def ensure_baseline(self, tool_name: str, file_path: str) -> dict:
+        def mutate(entry: dict, resolved_path: str, rel_path: str) -> None:
+            if "baseline" not in entry:
+                entry["baseline"] = self._baseline_ref(resolved_path, rel_path)
+
+        return self._with_manifest_entry(
+            tool_name,
+            file_path,
+            mutate,
+            log_label="baseline",
+            failure_message="Could not save baseline before modifying file",
+        )
+
+    def record_after(self, tool_name: str, file_path: str) -> dict:
+        def mutate(entry: dict, resolved_path: str, rel_path: str) -> None:
+            if "baseline" not in entry:
+                entry["baseline"] = {"exists": False}
+            entry["after"] = _blob_ref_from_state(_capture_file_state(resolved_path), self.journal_dir, rel_path, "after")
+
+        return self._with_manifest_entry(
+            tool_name,
+            file_path,
+            mutate,
+            log_label="after snapshot",
+            failure_message="Could not save after snapshot",
+        )
 
     def finalize(self, *, cleanup_empty: bool = False) -> dict:
         """Reconcile all registered files with their final workspace state.
