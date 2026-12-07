@@ -52,6 +52,74 @@ def _make_sub_context_manager(context_manager, parent_session_id: str):
     sub_cm._memory_store = {}
     return sub_cm
 
+
+def _consume_sub_agent_stream(runtime, request, *, cancel_event,
+                              context_compressor, agent_id, chunks,
+                              collected_msgs, persister, sse_callback,
+                              delta_frame, on_persist_error):
+    """Drain one ``infer_stream`` run on behalf of a nested agent tool call.
+
+    ``delegate`` and ``talk_to`` each start a sub-agent conversation and then do
+    the same bookkeeping for every message the inference loop yields:
+
+    * tag the message with the agent that produced it, unless the loop has
+      already attributed it,
+    * rewrite the ``model_id`` inside a usage frame, so the statistics the
+      parent shows name the model that actually ran for the sub-agent,
+    * track the model-round boundary, so a re-rolled round can have its
+      contribution cut out of ``chunks`` again (``discard_stream_output``),
+    * stream the assistant deltas out -- ``delta_frame`` builds that frame at the
+      call site, since the two tools describe the event differently -- and
+    * persist every completed round into the SubAgent Session, reporting a
+      failure through ``on_persist_error`` because the two tools log it with
+      different context.
+
+    Exceptions raised by ``infer_stream`` itself are deliberately not caught
+    here: delegate lets them reach its own ``Error:`` string, talk_to turns them
+    into an error result for that one target agent.
+    """
+    round_chunk_start = 0
+    for msg in runtime.infer_stream(
+        request,
+        cancel_event=cancel_event,
+        on_round_complete=context_compressor,
+        on_context_overflow=(
+            context_compressor.ensure_within_budget
+            if context_compressor is not None else None
+        ),
+    ):
+        msg.agent_id = getattr(msg, "agent_id", None) or agent_id
+        if msg.role == "usage":
+            try:
+                usage_stat = json.loads(msg.content)
+                usage_stat["model_id"] = request.model_id
+                msg.content = json.dumps(usage_stat, ensure_ascii=False)
+            except (TypeError, ValueError, AttributeError):
+                pass
+        collected_msgs.append(msg)
+        if getattr(msg, "discard_stream_output", False):
+            # The inference loop is re-rolling this model round (degenerate
+            # output, or a stream that died mid-way).  Nothing it streamed may
+            # reach the caller, just as the marker drops it from the sub-agent's
+            # own history -- so its slice of ``chunks`` is cut here.
+            del chunks[round_chunk_start:]
+        elif msg.role == "assistant" and msg.content:
+            chunks.append(msg.content)
+            if sse_callback is not None:
+                try:
+                    sse_callback(delta_frame(msg.content))
+                except Exception:
+                    pass  # SSE 写入失败不中断推理
+        if msg.role in ("usage", "tool"):
+            # A round boundary: the chunks from here on belong to the next model
+            # round, which may itself be re-rolled.
+            round_chunk_start = len(chunks)
+        if persister is not None and msg.role in ("usage", "tool"):
+            persist_err = persister.persist_completed(collected_msgs)
+            if persist_err is not None:
+                on_persist_error(persist_err)
+
+
 DELEGATE_TOOL_CONFIG = ToolConfig(
     tool_id="delegate",
     tool_type="function",
@@ -178,7 +246,6 @@ def _make_delegate_fn(runtime, thread_local):
         sse_callback = getattr(thread_local, "sse_callback", None)
         tool_scope = getattr(thread_local, "tool_scope", [])
         context_manager = getattr(thread_local, "context_manager", None)
-        sub_session_manager = getattr(thread_local, "session_manager", None)
 
         try:
             resolved_ids = resolve_tool_ids(tools, tool_scope)
@@ -241,11 +308,6 @@ def _make_delegate_fn(runtime, thread_local):
                 thread_local.file_journal_user_message_timestamp = journal_timestamp
 
             chunks = []
-            # Where the model round currently in flight started contributing to
-            # ``chunks``.  A round that gets re-rolled contributes nothing (see
-            # the discard marker below), so its slice is cut here -- the same
-            # cut the persistence layer makes on the sub-session's turn.
-            round_chunk_start = 0
             collected_msgs = []
             persistence_warning = ""
             conversation_persister = None
@@ -287,58 +349,36 @@ def _make_delegate_fn(runtime, thread_local):
                     )
             try:
                 cancel_event = getattr(thread_local, "cancel_event", None)
-                for msg in runtime.infer_stream(
-                    request,
+
+                def _delta_frame(delta):
+                    # 推送流式增量帧
+                    return {
+                        "role": "tool",
+                        "name": "delegate",
+                        "tool_use_id": tool_use_id,
+                        "streaming": True,
+                        "delta": delta,
+                        "depth": current_depth + 1,
+                    }
+
+                def _persist_failed(err):
+                    logger.warning(
+                        "delegate: incremental SubAgent persistence failed: %s",
+                        err,
+                    )
+
+                _consume_sub_agent_stream(
+                    runtime, request,
                     cancel_event=cancel_event,
-                    on_round_complete=context_compressor,
-                    on_context_overflow=(
-                        context_compressor.ensure_within_budget
-                        if context_compressor is not None else None
-                    ),
-                ):
-                    msg.agent_id = getattr(msg, "agent_id", None) or getattr(thread_local, "agent_id", None)
-                    if msg.role == "usage":
-                        try:
-                            usage_stat = json.loads(msg.content)
-                            usage_stat["model_id"] = request.model_id
-                            msg.content = json.dumps(usage_stat, ensure_ascii=False)
-                        except (TypeError, ValueError, AttributeError):
-                            pass
-                    collected_msgs.append(msg)
-                    if getattr(msg, "discard_stream_output", False):
-                        # The inference loop is re-rolling this model round
-                        # (degenerate output, or a stream that died mid-way).
-                        # Nothing it streamed may reach the parent agent, just
-                        # as the marker drops it from the sub-session history.
-                        del chunks[round_chunk_start:]
-                    elif msg.role == "assistant" and msg.content:
-                        chunks.append(msg.content)
-                        # 推送流式增量帧
-                        if sse_callback is not None:
-                            try:
-                                sse_callback({
-                                    "role": "tool",
-                                    "name": "delegate",
-                                    "tool_use_id": tool_use_id,
-                                    "streaming": True,
-                                    "delta": msg.content,
-                                    "depth": current_depth + 1,
-                                })
-                            except Exception:
-                                pass  # SSE 写入失败不中断推理
-                    if msg.role in ("usage", "tool"):
-                        # A round boundary: from here on the chunks belong to
-                        # the next model round, which may itself be re-rolled.
-                        round_chunk_start = len(chunks)
-                    if conversation_persister is not None and msg.role in ("usage", "tool"):
-                        persist_err = conversation_persister.persist_completed(
-                            collected_msgs,
-                        )
-                        if persist_err is not None:
-                            logger.warning(
-                                "delegate: incremental SubAgent persistence failed: %s",
-                                persist_err,
-                            )
+                    context_compressor=context_compressor,
+                    agent_id=getattr(thread_local, "agent_id", None),
+                    chunks=chunks,
+                    collected_msgs=collected_msgs,
+                    persister=conversation_persister,
+                    sse_callback=sse_callback,
+                    delta_frame=_delta_frame,
+                    on_persist_error=_persist_failed,
+                )
             finally:
                 sub_journal_manager = getattr(thread_local, "file_journal_manager", None)
                 if sub_journal_manager is not None:
@@ -593,10 +633,6 @@ def _make_talk_to_fn(runtime, thread_local):
             )
 
             chunks = []
-            # Where the model round currently in flight started contributing to
-            # ``chunks``; a round that gets re-rolled contributes nothing, so
-            # its slice is cut on the discard marker below.
-            round_chunk_start = 0
             collected_msgs = []
             persistence_info = None
             conversation_persister = None
@@ -639,59 +675,37 @@ def _make_talk_to_fn(runtime, thread_local):
 
             infer_error = None
             try:
-                for msg in runtime.infer_stream(
-                    request,
+                def _delta_frame(delta):
+                    return {
+                        "role": "tool",
+                        "name": "talk_to",
+                        "tool_use_id": tool_use_id,
+                        "streaming": True,
+                        "delta": delta,
+                        "depth": parent_depth + 1,
+                        "agent_id": caller_agent_id,
+                        "target_agent_id": agent_id,
+                        "target_agent_nickname": nickname,
+                    }
+
+                def _persist_failed(err):
+                    logger.warning(
+                        "talk_to: incremental SubAgent persistence failed (%s): %s",
+                        agent_id, err,
+                    )
+
+                _consume_sub_agent_stream(
+                    runtime, request,
                     cancel_event=cancel_event,
-                    on_round_complete=context_compressor,
-                    on_context_overflow=(
-                        context_compressor.ensure_within_budget
-                        if context_compressor is not None else None
-                    ),
-                ):
-                    msg.agent_id = getattr(msg, "agent_id", None) or agent_id
-                    if msg.role == "usage":
-                        try:
-                            usage_stat = json.loads(msg.content)
-                            usage_stat["model_id"] = request.model_id
-                            msg.content = json.dumps(usage_stat, ensure_ascii=False)
-                        except (TypeError, ValueError, AttributeError):
-                            pass
-                    collected_msgs.append(msg)
-                    if getattr(msg, "discard_stream_output", False):
-                        # This model round is being re-rolled by the inference
-                        # loop (degenerate output, or a stream that died
-                        # mid-way): its deltas must not reach the calling agent.
-                        del chunks[round_chunk_start:]
-                    elif msg.role == "assistant" and msg.content:
-                        chunks.append(msg.content)
-                        if parent_sse_callback is not None:
-                            try:
-                                parent_sse_callback({
-                                    "role": "tool",
-                                    "name": "talk_to",
-                                    "tool_use_id": tool_use_id,
-                                    "streaming": True,
-                                    "delta": msg.content,
-                                    "depth": parent_depth + 1,
-                                    "agent_id": caller_agent_id,
-                                    "target_agent_id": agent_id,
-                                    "target_agent_nickname": nickname,
-                                })
-                            except Exception:
-                                pass
-                    if msg.role in ("usage", "tool"):
-                        # Round boundary: later chunks belong to the next model
-                        # round, which may itself be re-rolled.
-                        round_chunk_start = len(chunks)
-                    if conversation_persister is not None and msg.role in ("usage", "tool"):
-                        persist_err = conversation_persister.persist_completed(
-                            collected_msgs,
-                        )
-                        if persist_err is not None:
-                            logger.warning(
-                                "talk_to: incremental SubAgent persistence failed (%s): %s",
-                                agent_id, persist_err,
-                            )
+                    context_compressor=context_compressor,
+                    agent_id=agent_id,
+                    chunks=chunks,
+                    collected_msgs=collected_msgs,
+                    persister=conversation_persister,
+                    sse_callback=parent_sse_callback,
+                    delta_frame=_delta_frame,
+                    on_persist_error=_persist_failed,
+                )
             except Exception as exc:
                 infer_error = exc
             finally:
@@ -741,7 +755,7 @@ def _make_talk_to_fn(runtime, thread_local):
         ordered: list[str] = []
         for name, agent in resolved:
             aid = agent["agent_id"] if agent else name
-            nickname, result = result_by_agent.get(aid, (name, f"Error: Agent not found."))
+            nickname, result = result_by_agent.get(aid, (name, "Error: Agent not found."))
             ordered.append(f"**{nickname}** ({aid}): {result}")
 
         # 推送结束帧
