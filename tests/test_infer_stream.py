@@ -857,6 +857,84 @@ def test_infer_stream_max_rounds_yields_assistant_note_not_fake_tool() -> None:
     assert note_msgs[0].role == "assistant"
 
 
+def test_infer_stream_usage_frames_separate_round_from_generation():
+    """A usage frame written before a round's tools run marks the round; the
+    frame that ends the generation also marks the generation.
+
+    Both kinds come from one builder now, so this pins what still differs and
+    what must not:
+      * the mid-loop frame carries no ``overall_ms`` (this round's tool time
+        has not happened yet) and no timestamp on the message itself;
+      * the frames that end the generation carry ``overall_ms`` and a message
+        timestamp;
+      * every other key is present at both sites — a field added to one copy
+        must not silently miss the other.
+    """
+    model_registry = _make_model_registry("openai")
+    tool_registry = ToolRegistry()
+    runtime = Runtime(model_registry=model_registry, tool_registry=tool_registry)
+
+    stream = _make_openai_sse_response(["done"])
+    request = InferenceRequest(model_id="test-model", text="hi", stream=True)
+    with patch("urllib.request.urlopen", side_effect=_mock_urlopen_with_stream(stream)):
+        messages = list(runtime.infer_stream(request))
+
+    one_round = [m for m in messages if m.role == "usage"]
+    assert len(one_round) == 1
+    assert one_round[0].timestamp is not None, "the frame that ends the turn is timestamped"
+    assert "overall_ms" in json.loads(one_round[0].content)
+
+    # max_tool_rounds=1 with a tool call emits both kinds: the mid-loop frame
+    # of round 1, then the frame that ends the generation.
+    tool_registry.register(
+        ToolConfig(
+            tool_id="dummy_tool",
+            tool_type="function",
+            name="dummy_tool",
+            description="A dummy tool",
+            parameters={"type": "object", "properties": {}, "required": []},
+        ),
+        callable_fn=lambda: "tool_result",
+    )
+    request = InferenceRequest(
+        model_id="test-model",
+        tool_ids=["dummy_tool"],
+        text="hi",
+        stream=True,
+        max_tool_rounds=1,
+    )
+    call_count = [0]
+
+    def mock_urlopen(request, **kwargs):
+        call_count[0] += 1
+        tool_stream = _make_openai_tool_calls_sse("dummy_tool", f"call_{call_count[0]}")
+        mock_resp = MagicMock()
+        mock_resp.__iter__ = lambda self: iter(tool_stream.readlines())
+        mock_resp.read = tool_stream.read
+        mock_resp.close = MagicMock()
+        mock_resp.__enter__ = lambda s: s
+        mock_resp.__exit__ = MagicMock(return_value=False)
+        return mock_resp
+
+    with patch("urllib.request.urlopen", side_effect=mock_urlopen):
+        messages = list(runtime.infer_stream(request))
+
+    usage = [m for m in messages if m.role == "usage"]
+    assert len(usage) == 2
+    mid_loop, last = usage
+    assert mid_loop.timestamp is None, "the round frame is not a generation boundary"
+    assert last.timestamp is not None
+
+    mid_stat = json.loads(mid_loop.content)
+    last_stat = json.loads(last.content)
+    assert "overall_ms" not in mid_stat
+    assert "overall_ms" in last_stat
+    assert set(mid_stat) == set(last_stat) - {"overall_ms"}, (
+        "both sites must report the same fields apart from overall_ms: "
+        f"{sorted(set(mid_stat) ^ (set(last_stat) - {'overall_ms'}))}"
+    )
+
+
 # ---------------------------------------------------------------------------
 # Tests: degenerate model rounds (no tool call, text is XML markup only)
 # ---------------------------------------------------------------------------

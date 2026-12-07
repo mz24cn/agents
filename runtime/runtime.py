@@ -45,6 +45,20 @@ from runtime.common import (
     get_workspace,
     env_int,
 )
+from runtime.models import (
+    InferenceRequest,
+    InferenceResult,
+    Message,
+    TokenStat,
+    ToolConfig,
+)
+# ``runtime.protocols`` / ``runtime.registry`` close no cycle (each only needs
+# ``runtime.models`` + ``runtime.common``), so they sit with the other imports
+# instead of at a section boundary mid-file.  Imports that *are* deferred --
+# ``runtime.category_tree_builder`` and friends inside functions -- stay that
+# way on purpose; see tests/test_py37_lazy_import_blast_radius.py.
+from runtime.protocols import PROTOCOL_MAP
+from runtime.registry import ModelRegistry, ToolRegistry
 
 _logger = logging.getLogger("runtime.runtime")
 
@@ -625,16 +639,6 @@ _DEFAULT_USER_AGENT = os.environ.get(
     "Mozilla/5.0 (compatible; AgentService/1.0)",
 )
 
-from runtime.models import (
-    InferenceRequest,
-    InferenceResult,
-    Message,
-    TokenStat,
-    ToolConfig,
-)
-from runtime.protocols import PROTOCOL_MAP
-from runtime.registry import ModelRegistry, ToolRegistry
-
 
 def _merge_session_client_tools(tools: list, client_tools: Optional[list]) -> list:
     """Add request-scoped client-side tools to the tool set sent to the model.
@@ -701,6 +705,61 @@ def _max_rounds_note(max_rounds: int, pending_calls: Optional[list] = None) -> s
         f"Error: maximum tool-call rounds ({max_rounds}) reached. "
         f"Tool call(s) were NOT executed: {names}."
     )
+
+
+def _round_stat_dict(
+    round_prompt: int,
+    round_completion: int,
+    round_cached_input,
+    round_new_token_cache,
+    round_usage_reported: bool,
+    total_prompt: int,
+    total_completion: int,
+    net_ms: float,
+    request_started_at: str,
+    first_token_timestamp: Optional[str],
+    ttft_ms: Optional[float],
+    overall_start: Optional[float] = None,
+) -> dict:
+    """Build the payload of the ``role='usage' name='round'`` message.
+
+    Three sites in ``infer_stream`` emit that frame: before a round's tool
+    calls are executed, and the two that end the generation (turn finished, or
+    ``max_tool_rounds`` exceeded).  Their only difference is ``overall_ms``:
+    only the two terminal frames carry it, because a mid-loop frame is written
+    while this round's tools have not run yet and the total for the whole
+    generation belongs to the frame that closes it.  Pass ``overall_start``
+    (the ``time.monotonic()`` of the generation start) at those sites; leaving
+    it out omits the field.
+
+    Key insertion order is preserved as it was at each site.
+    """
+    stat: dict = {
+        "prompt_tokens": round_prompt,
+        "completion_tokens": round_completion,
+        "total_tokens": round_prompt + round_completion,
+        "cached_input_tokens": round_cached_input,
+        "new_token_cache": round_new_token_cache,
+        "usage_reported": round_usage_reported,
+        "total_prompt_tokens": total_prompt,
+        "total_completion_tokens": total_completion,
+        "total_all_tokens": total_prompt + total_completion,
+        "net_ms": round(net_ms, 1),
+        # total_ms is inference-only: equal to net_ms when there are no tool
+        # calls, and never includes the tool time of the round it is emitted in.
+        "total_ms": round(net_ms, 1),
+    }
+    if overall_start is not None:
+        stat["overall_ms"] = round((time.monotonic() - overall_start) * 1000, 1)
+    stat["request_started_at"] = request_started_at
+    stat["completed_at"] = _now_iso()
+    if not round_usage_reported:
+        stat["estimated"] = True
+    if first_token_timestamp:
+        stat["first_token_timestamp"] = first_token_timestamp
+    if ttft_ms is not None:
+        stat["ttft_ms"] = round(ttft_ms, 1)
+    return stat
 
 
 def _normalize_tool_call_order(messages: list) -> list:
@@ -4602,28 +4661,12 @@ class Runtime:
 
             # No tool call — done; yield stat and return
             if not tool_calls_to_execute:
-                stat_dict: dict = {
-                    "prompt_tokens": round_prompt,
-                    "completion_tokens": round_completion,
-                    "total_tokens": round_prompt + round_completion,
-                    "cached_input_tokens": round_cached_input,
-                    "new_token_cache": round_new_token_cache,
-                    "usage_reported": round_usage_reported,
-                    "total_prompt_tokens": total_prompt,
-                    "total_completion_tokens": total_completion,
-                    "total_all_tokens": total_prompt + total_completion,
-                    "net_ms": round(net_ms, 1),
-                    "total_ms": round(net_ms, 1),  # no tool calls, total == net
-                    "overall_ms": round((time.monotonic() - overall_start) * 1000, 1),
-                    "request_started_at": request_started_at,
-                    "completed_at": _now_iso(),
-                }
-                if not round_usage_reported:
-                    stat_dict["estimated"] = True
-                if first_token_timestamp:
-                    stat_dict["first_token_timestamp"] = first_token_timestamp
-                if ttft_ms is not None:
-                    stat_dict["ttft_ms"] = round(ttft_ms, 1)
+                stat_dict = _round_stat_dict(
+                    round_prompt, round_completion, round_cached_input,
+                    round_new_token_cache, round_usage_reported, total_prompt,
+                    total_completion, net_ms, request_started_at,
+                    first_token_timestamp, ttft_ms, overall_start=overall_start,
+                )
                 yield Message(role="usage", timestamp=_now_iso(), name="round", content=json.dumps(stat_dict))
                 if client_tool_handoff:
                     # Normal exit, not an interruption: every server-side call
@@ -4678,54 +4721,23 @@ class Runtime:
                     content=note,
                     tool_calls_dropped=True,
                 )
-                stat_dict = {
-                    "prompt_tokens": round_prompt,
-                    "completion_tokens": round_completion,
-                    "total_tokens": round_prompt + round_completion,
-                    "cached_input_tokens": round_cached_input,
-                    "new_token_cache": round_new_token_cache,
-                    "usage_reported": round_usage_reported,
-                    "total_prompt_tokens": total_prompt,
-                    "total_completion_tokens": total_completion,
-                    "total_all_tokens": total_prompt + total_completion,
-                    "net_ms": round(net_ms, 1),
-                    "total_ms": round(net_ms, 1),
-                    "overall_ms": round((time.monotonic() - overall_start) * 1000, 1),
-                    "request_started_at": request_started_at,
-                    "completed_at": _now_iso(),
-                }
-                if not round_usage_reported:
-                    stat_dict["estimated"] = True
-                if first_token_timestamp:
-                    stat_dict["first_token_timestamp"] = first_token_timestamp
-                if ttft_ms is not None:
-                    stat_dict["ttft_ms"] = round(ttft_ms, 1)
+                stat_dict = _round_stat_dict(
+                    round_prompt, round_completion, round_cached_input,
+                    round_new_token_cache, round_usage_reported, total_prompt,
+                    total_completion, net_ms, request_started_at,
+                    first_token_timestamp, ttft_ms, overall_start=overall_start,
+                )
                 yield Message(role="usage", timestamp=_now_iso(), name="round", content=json.dumps(stat_dict))
                 return
 
             # Yield stat BEFORE tool execution — usage info is already available
             # from the LLM response (round_prompt/round_completion), no need to wait
-            stat_dict = {
-                "prompt_tokens": round_prompt,
-                "completion_tokens": round_completion,
-                "total_tokens": round_prompt + round_completion,
-                "cached_input_tokens": round_cached_input,
-                "new_token_cache": round_new_token_cache,
-                "usage_reported": round_usage_reported,
-                "total_prompt_tokens": total_prompt,
-                "total_completion_tokens": total_completion,
-                "total_all_tokens": total_prompt + total_completion,
-                "net_ms": round(net_ms, 1),
-                "total_ms": round(net_ms, 1),  # inference-only for tool-call rounds
-                "request_started_at": request_started_at,
-                "completed_at": _now_iso(),
-            }
-            if not round_usage_reported:
-                stat_dict["estimated"] = True
-            if first_token_timestamp:
-                stat_dict["first_token_timestamp"] = first_token_timestamp
-            if ttft_ms is not None:
-                stat_dict["ttft_ms"] = round(ttft_ms, 1)
+            stat_dict = _round_stat_dict(
+                round_prompt, round_completion, round_cached_input,
+                round_new_token_cache, round_usage_reported, total_prompt,
+                total_completion, net_ms, request_started_at,
+                first_token_timestamp, ttft_ms,
+            )
             yield Message(role="usage", name="round", content=json.dumps(stat_dict))
 
             # Skills keep the existing sequential progressive-disclosure path.
