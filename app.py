@@ -63,21 +63,31 @@ def _remove_pid_file() -> None:
         pass
 
 
-# 可选的位置参数（host:port 或 port），作为 start() 的最终重载值；
-# 不再读取 AGENTS_HOST / AGENTS_PORT，访问地址由 start() 里的
-# AGENTS_URL（或默认值）决定。
-host = None
-port = None
-if len(sys.argv) > 1:
-    arg = sys.argv[1]
-    parts = arg.split(":", 1)
-    if len(parts) == 1:
-        port = int(parts[0])
-    else:
-        host = parts[0]
-        port = int(parts[1])
+def _parse_cli_override(argv: list) -> tuple:
+    """The optional positional argument (``host:port`` or ``port``), which is
+    the final override for ``start()``.  AGENTS_HOST / AGENTS_PORT are no longer
+    read: the address comes from AGENTS_URL (or the defaults) inside ``start()``.
+
+    Parsed when the server is started rather than at import time: importing this
+    module (installer smoke check, a test, a tool) must not be steered by
+    somebody else's ``sys.argv``.
+    """
+    host = None
+    port = None
+    if len(argv) > 1:
+        arg = argv[1]
+        parts = arg.split(":", 1)
+        if len(parts) == 1:
+            port = int(parts[0])
+        else:
+            host = parts[0]
+            port = int(parts[1])
+    return host, port
+
 
 if __name__ == "__main__":
+    host, port = _parse_cli_override(sys.argv)
+
     workspace_dir = os.environ.get("AGENTS_WORKSPACE", "")
     if not workspace_dir or not os.path.exists(workspace_dir):
         workspace_dir = os.path.expanduser("~/workspace")
