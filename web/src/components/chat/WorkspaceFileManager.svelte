@@ -1,16 +1,9 @@
 <script>
-  import { tick } from 'svelte'
+  import { onDestroy, tick } from 'svelte'
   import { t } from '../../lib/i18n.svelte.js'
-  import { workspace as workspaceApi } from '../../lib/api.js'
+  import { apiFetch, workspace as workspaceApi } from '../../lib/api.js'
   import { remoteWorkspace } from '../../lib/remote-execution.svelte.js'
-  import {
-    isMissingChunksError,
-    isTransientUploadError,
-    mapWithConcurrency,
-    missingChunkIds,
-    fileLanded,
-    chunkRequestPromise,
-  } from '../../lib/workspace-upload.js'
+  import { createUploadQueue } from '../../lib/workspace-upload-queue.svelte.js'
   import { highlightByLines, escapeHtml, getFileLang, isMarkdownFile } from '../../lib/highlight.js'
   import { copyToClipboard } from '../../lib/clipboard.js'
   import { renderMarkdown, bindMarkdownExtras } from '../../lib/markdown.js'
@@ -18,6 +11,7 @@
   import ConfirmDialog from '../ConfirmDialog.svelte'
   import DocumentPreview from './DocumentPreview.svelte'
   import DownloadProgress from './DownloadProgress.svelte'
+  import { createWorkspacePreview } from '../../lib/workspace-preview.svelte.js'
 
   /**
    * 工作区文件管理器面板
@@ -94,21 +88,33 @@
   let nameFilterQuery = $state(readLocalStorage(NAME_FILTER_STORAGE_KEY, ''))
   let sortByTimeDesc = $state(readLocalStorage(SORT_TIME_DESC_STORAGE_KEY, '0') === '1')
   let nameFilterTimer = null
-  // 预览相关
-  let previewFile = $state(null)
-  let previewContent = $state('')
-  let previewReturnView = $state('list')
+  // 预览的取数与取消语义在 lib/workspace-preview.svelte.js（脱离整组件渲染即可单测）；
+  // 这里只留「预览视图」的读侧别名，以及预览内搜索 / 图像缩放这些必须贴着 DOM 的状态。
+  const preview = createWorkspacePreview({
+    // 远程模式下 content() 走母端 /v1/env-proxy 桥；两者都走 apiFetch，会话过期时
+    // 会触发登录并重试一次（FE-07），signal 一路带到重试那一次
+    getApi: () => wsApi,
+    fetchImpl: apiFetch,
+    onError: (message) => { error = message },
+  })
+  let previewFile = $derived(preview.state.file)
+  let previewContent = $derived(preview.state.content)
+  let previewObjectUrl = $derived(preview.state.objectUrl)
+  // 预览导航：进入预览时快照「当时看到的列表」（目录列表或搜索结果，含排序/过滤），
+  // 之后列表再怎么变也不影响前后翻页 —— 对应"进入预览前的列表"语义
+  let previewNavList = $derived(preview.state.navList)
+  // 预览下载进度：显示策略见 lib/preview-progress.js（大文件立即显示，小文件走反闪烁
+  // 延迟）；done = 数据已拿完、条子满格淡出中，见 DownloadProgress.svelte
+  let previewDownload = $derived(preview.state.download)
   let previewSearchQuery = $state('')
   let previewSearchCurrent = $state(-1)
   let previewSearchTotal = $state(0)
   let textPreviewEl = $state(null)
   let previewSearchMatches = []
-  let previewDownload = $state({ loading: false, visible: false, received: 0, total: 0, token: 0 })
-  let previewObjectUrl = $state('')
-  let previewAbortController = null
-  // 预览导航：进入预览时快照「当时看到的列表」（目录列表或搜索结果，含排序/过滤），
-  // 之后列表再怎么变也不影响前后翻页 —— 对应"进入预览前的列表"语义
-  let previewNavList = $state([])
+  // FE-08：下面三个定时器原本是「发出去就忘掉句柄」的裸 setTimeout，卸载后照样回调。
+  let searchFocusTimer = null
+  let suppressMenuReleaseTimer = null
+  let longPressFiredTimer = null
   // 图像预览双击缩放：放大到短边贴合窗口（长边溢出出现滚动条），再双击还原
   let previewImageZoomed = $state(false)
   let previewImageZoomSize = $state(null) // { w, h } 放大后的像素尺寸
@@ -141,8 +147,20 @@
   let trackedRemoteEnvKey = $state('')
   // 树代际：环境切换时使在途的树初始化/导航失效，防止旧环境节点插入新树
   let treeGen = 0
-  let uploadTasks = $state([])
-  let uploadQueueRunning = false
+  // 上传任务队列（排队 / 分片并发 / 暂停继续取消重试 / complete 失败自愈）整块下沉到
+  // lib/workspace-upload-queue.svelte.js：语义逐条照搬，脱离组件渲染即可单测。这里只留
+  // 「用哪个 api、哪些目录能写、落地后刷新什么」这三件属于面板的事，以及读侧别名。
+  const upload = createUploadQueue({
+    getApi: () => wsApi,
+    isAllowedArea: (dirPath) => isAllowedFileArea(dirPath),
+    currentDirPath: () => currentPath,
+    hasWorkspaceRoot: () => Boolean(workspacePath),
+    onLanded: async (task) => {
+      if (pathsEqual(currentPath, task.target_dir_path)) loadFiles(currentPath)
+      await refreshTreeNodeChildren(task.target_dir_path)
+    },
+  })
+  let uploadTasks = $derived(upload.state.tasks)
   // Backend-approved clipboard/upload directory (/tmp on Unix, OS temp on
   // Windows). It is a special writable/selectable area outside the workspace.
   let pasteDirectoryPath = $state('')
@@ -285,21 +303,6 @@
 
   function getSortMode() {
     return sortByTimeDesc ? 'recent' : 'name'
-  }
-
-  function topLevelNameUnderCurrentPath(filePath, fallbackName = '') {
-    const normalizedFilePath = normalizePathForCompare(filePath)
-    const normalizedCurrentPath = normalizePathForCompare(currentPath)
-    const isWin = isWindowsStylePath(normalizedFilePath) || isWindowsStylePath(normalizedCurrentPath)
-    const cmpFilePath = isWin ? normalizedFilePath.toLowerCase() : normalizedFilePath
-    const cmpCurrentPath = isWin ? normalizedCurrentPath.toLowerCase() : normalizedCurrentPath
-    if (cmpCurrentPath && cmpFilePath.startsWith(cmpCurrentPath + '/')) {
-      return normalizedFilePath.slice(normalizedCurrentPath.length + 1).split('/')[0] || fallbackName
-    }
-    if (!cmpCurrentPath && cmpFilePath.startsWith('/')) {
-      return normalizedFilePath.slice(1).split('/')[0] || fallbackName
-    }
-    return fallbackName
   }
 
   function matchesNameFilter(file, isSearchList) {
@@ -458,9 +461,6 @@
     const normalizedWs = wsPath.replace(/\\/g, '/').toLowerCase()
     for (const root of roots) {
       const rootPath = root.name
-      const normalizedRoot = rootPath.replace(/\\/g, '/').toLowerCase().replace(/\/$/, '')
-      // 判断工作区是否在该根节点下
-      const isUnderThisRoot = normalizedWs === normalizedRoot || normalizedWs.startsWith(normalizedRoot + '/')
       treeNodes.push({
         path: rootPath,
         name: rootPath,
@@ -512,7 +512,6 @@
     const segments = relative.split('/').filter(Boolean)
 
     let parentPath = wsRoot.path
-    let parentIdx = wsRootIdx
     for (let i = 0; i < segments.length; i++) {
       const seg = segments[i]
       const segPath = childPath(parentPath, seg)
@@ -533,7 +532,6 @@
         break
       }
       parentPath = segPath
-      parentIdx = nodeIdx
     }
 
     treeNodes = [...treeNodes] // 触发响应式
@@ -965,7 +963,10 @@
       searchResults = []
     } else {
       searchOpen = true
-      setTimeout(() => { searchInputEl?.focus() }, 50)
+      // 句柄归组件所有：面板可能在 50ms 内就被 ChatPage 重建（切会话），
+      // 不记句柄会在卸载后仍然去 focus 一个已经不存在的输入框。
+      if (searchFocusTimer) clearTimeout(searchFocusTimer)
+      searchFocusTimer = setTimeout(() => { searchFocusTimer = null; searchInputEl?.focus() }, 50)
     }
   }
 
@@ -1033,126 +1034,47 @@
     enterDirectory(parentPath)
   }
 
-  function clearPreviewObjectUrl() {
-    if (previewObjectUrl) {
-      URL.revokeObjectURL(previewObjectUrl)
-      previewObjectUrl = ''
-    }
-  }
+  /**
+   * FE-08：面板会随 ChatPage 切会话 / 切 workspace 被重建，下面这几类资源不属于任何
+   * effect，必须由组件自己收回：
+   *   1. 预览子系统（在途下载的 abort、objectURL、露出/淡出计时器）—— preview.destroy()
+   *      一次收干净，语义分档见 lib/workspace-preview.svelte.js；
+   *   2. 三个兜底定时器：卸载后照样回调。
+   */
+  onDestroy(() => {
+    preview.destroy()
+    if (nameFilterTimer) { clearTimeout(nameFilterTimer); nameFilterTimer = null }
+    if (searchFocusTimer) { clearTimeout(searchFocusTimer); searchFocusTimer = null }
+    if (longPressTimer) { clearTimeout(longPressTimer); longPressTimer = null }
+    if (suppressMenuReleaseTimer) { clearTimeout(suppressMenuReleaseTimer); suppressMenuReleaseTimer = null }
+    if (longPressFiredTimer) { clearTimeout(longPressFiredTimer); longPressFiredTimer = null }
+  })
 
-  function cancelPreviewDownload() {
-    previewAbortController?.abort()
-    previewAbortController = null
-    previewDownload.token += 1
-    previewDownload.loading = false
-    previewDownload.visible = false
-    previewDownload.received = 0
-    previewDownload.total = 0
-  }
-
-  async function downloadPreviewContent(file, responseType = 'text') {
-    cancelPreviewDownload()
-    clearPreviewObjectUrl()
-
-    const token = previewDownload.token + 1
-    const controller = new AbortController()
-    previewAbortController = controller
-    previewDownload.token = token
-    previewDownload.loading = true
-    previewDownload.visible = false
-    previewDownload.received = 0
-    previewDownload.total = 0
-
-    const progressDelay = setTimeout(() => {
-      if (previewDownload.loading && previewDownload.token === token) {
-        previewDownload.visible = true
-      }
-    }, 500)
-
-    try {
-      const response = await fetch(wsApi.content(file.path, false), { signal: controller.signal })
-      if (!response.ok) throw new Error('Failed to load file content')
-
-      const total = Number.parseInt(response.headers.get('Content-Length') || '0', 10) || 0
-      previewDownload.total = total
-
-      if (!response.body?.getReader) {
-        const result = responseType === 'blob' ? await response.blob() : await response.text()
-        if (previewDownload.token !== token) return null
-        previewDownload.received = responseType === 'blob' ? result.size : new TextEncoder().encode(result).byteLength
-        return result
-      }
-
-      const reader = response.body.getReader()
-      const chunks = []
-      const decoder = responseType === 'text' ? new TextDecoder() : null
-      let text = ''
-      while (true) {
-        const { done, value } = await reader.read()
-        if (done) break
-        if (previewDownload.token !== token) {
-          await reader.cancel()
-          return null
-        }
-        previewDownload.received += value.byteLength
-        if (decoder) text += decoder.decode(value, { stream: true })
-        else chunks.push(value)
-      }
-
-      if (previewDownload.token !== token) return null
-      if (decoder) return text + decoder.decode()
-      return new Blob(chunks, { type: response.headers.get('Content-Type') || 'application/octet-stream' })
-    } catch (err) {
-      if (err?.name !== 'AbortError' && previewDownload.token === token) throw err
-      return null
-    } finally {
-      clearTimeout(progressDelay)
-      if (previewDownload.token === token) {
-        previewAbortController = null
-        previewDownload.loading = false
-        previewDownload.visible = false
-      }
-    }
-  }
-
-  // 预览文件
   async function previewFileContent(file) {
     if (!isPreviewable(file)) {
       return // 不支持预览的文件类型
     }
-    
+
     resetPreviewSearch()
     resetPreviewImageZoom()
-    // 只在首次打开时快照返回视图；预览内 ◀/▶ 导航时 viewMode 已是 'preview'，
-    // 若覆盖会把返回视图弄丢，关闭预览后列表区永久隐藏（viewMode 卡在 'preview'）
-    if (viewMode !== 'preview') previewReturnView = viewMode
-    // 导航列表快照：当前可见列表中所有可预览的文件（目录列表或搜索结果）
-    previewNavList = displayedFiles.filter(f => !f.is_dir && isPreviewable(f))
-    previewFile = {
-      ...file,
-      is_pdf: isPdfFile(file.name),
-      is_docx: isDocxFile(file.name),
-    }
+    const kind = file.is_video ? 'blob' : (file.is_text ? 'text' : 'none')
+    const loading = preview.open({
+      file: {
+        ...file,
+        is_pdf: isPdfFile(file.name),
+        is_docx: isDocxFile(file.name),
+      },
+      kind,
+      // 导航列表快照：当前可见列表中所有可预览的文件（目录列表或搜索结果）
+      navList: displayedFiles.filter(f => !f.is_dir && isPreviewable(f)),
+      // 只在首次打开时快照返回视图；预览内 ◀/▶ 导航时 viewMode 已是 'preview'，
+      // 若覆盖会把返回视图弄丢，关闭预览后列表区永久隐藏（viewMode 卡在 'preview'）
+      viewMode,
+    })
+    // open() 同步部分已经把 file / 进度状态立好（进度条必须现在就出现在预览顶部），
+    // 所以先切视图再 await —— 与拆分前的顺序一致
     viewMode = 'preview'
-    previewContent = ''
-    
-    if (file.is_text) {
-      try {
-        const content = await downloadPreviewContent(file, 'text')
-        if (content !== null) previewContent = content
-      } catch (err) {
-        error = err.message
-      }
-    } else if (file.is_video) {
-      try {
-        const blob = await downloadPreviewContent(file, 'blob')
-        if (blob !== null) {
-          previewObjectUrl = URL.createObjectURL(blob)
-        }
-      } catch (err) {
-        error = err.message
-      }
-    }
+    await loading
   }
 
   /**
@@ -1160,23 +1082,19 @@
    */
   async function openAsTextFile(file) {
     if (!file || file.is_dir) return
-    
+
     resetPreviewSearch()
     resetPreviewImageZoom()
-    // 同 previewFileContent：仅在非预览态时快照返回视图，避免 ◀/▶ 导航后丢失
-    if (viewMode !== 'preview') previewReturnView = viewMode
-    // 「按文本打开」模式下任何文件都可预览，导航列表取全部非目录文件
-    previewNavList = displayedFiles.filter(f => !f.is_dir)
-    previewFile = { ...file, is_text: true, is_image: false, is_audio: false, is_video: false, forcePlainText: true }
+    const loading = preview.open({
+      file: { ...file, is_text: true, is_image: false, is_audio: false, is_video: false, forcePlainText: true },
+      kind: 'text',
+      // 「按文本打开」模式下任何文件都可预览，导航列表取全部非目录文件
+      navList: displayedFiles.filter(f => !f.is_dir),
+      // 同 previewFileContent：仅在非预览态时快照返回视图，避免 ◀/▶ 导航后丢失
+      viewMode,
+    })
     viewMode = 'preview'
-    previewContent = ''
-    
-    try {
-      const content = await downloadPreviewContent(file, 'text')
-      if (content !== null) previewContent = content
-    } catch (err) {
-      error = err.message
-    }
+    await loading
   }
 
   // ===== 预览标题栏：上一个/下一个文件 =====
@@ -1223,6 +1141,9 @@
     for (const mark of marks) {
       mark.replaceWith(document.createTextNode(mark.textContent || ''))
     }
+    // 预览正文是 {@html} 渲染的，搜索高亮会把文本节点切碎；还原后必须 normalize 才能
+    // 把碎片并回去（下次搜索/再次高亮才正确）。这段 DOM 不在 Svelte 管理范围内。
+    // eslint-disable-next-line svelte/no-dom-manipulating
     textPreviewEl.normalize()
     previewSearchMatches = []
     previewSearchCurrent = -1
@@ -1330,14 +1251,9 @@
     if (!previewFile) return // 无预览时不重置状态（enterDirectory 也会调用本函数）
     resetPreviewSearch()
     resetPreviewImageZoom()
-    previewNavList = []
-    cancelPreviewDownload()
-    clearPreviewObjectUrl()
-    // 只在真正关闭预览时恢复进入预览前的视图；
-    // 若无条件执行，陈旧的 previewReturnView 会在目录导航时把当前 list/grid 视图覆盖掉
-    viewMode = previewReturnView
-    previewFile = null
-    previewContent = ''
+    // 收回进度条、计时器与 objectURL，并取回进入预览前的视图。视图只在这里恢复：
+    // 无条件执行的话，陈旧的 returnView 会在目录导航时把当前 list/grid 视图覆盖掉
+    viewMode = preview.close()
   }
 
   // 渲染预览 HTML
@@ -1500,11 +1416,6 @@
     return displayedFiles.filter(f => selectedFiles.has(f.path))
   }
 
-  // 判断是否有多选
-  function hasMultiSelection() {
-    return selectedFiles.size > 1
-  }
-
   // 批量下载
   function downloadSelectedFiles() {
     const files = getSelectedFiles().filter(f => !f.is_dir)
@@ -1611,10 +1522,14 @@
   const LONG_PRESS_DELAY = 500
   const LONG_PRESS_MOVE_TOLERANCE = 16
   let longPressTimer = null
-  let longPressInfo = null   // { file, x, y, startX, startY }
+  // 按压高亮要在模板里读（class:long-pressing={...}），所以必须是 $state：
+  // 以前是普通 let，Svelte 5 下模板不会跟着变，长按时目标项没有按压高亮，
+  // 编译期也只有两条 non_reactive_update 告警（审计 FE-01）。
+  // 只在脚本内部用的 timer / fired / suppressMenuRelease 保持普通 let，不必进响应式。
+  let longPressInfo = $state(null)   // { file, x, y, startX, startY }
   let longPressFired = false // 长按已触发；用于吞掉松手后的合成 click
   let suppressMenuRelease = false // 长按松手时手指正压在菜单上：抑制这次合成 mousedown，防止误触菜单项或误关菜单
-  let longPressActive = false // 正在按住（菜单未弹出前）：给目标项按压高亮，也便于确认功能已生效
+  let longPressActive = $state(false) // 正在按住（菜单未弹出前）：给目标项按压高亮，也便于确认功能已生效
 
   function startFileLongPress(e, file) {
     if (e.touches.length > 1) return
@@ -1631,9 +1546,9 @@
       longPressFired = true
       // 松手时手指正压在菜单上：抑制这次合成 mousedown，防止误触发菜单项或误关菜单
       suppressMenuRelease = true
-      setTimeout(() => { suppressMenuRelease = false }, 5000) // 保险复位
+      suppressMenuReleaseTimer = setTimeout(() => { suppressMenuRelease = false; suppressMenuReleaseTimer = null }, 5000) // 保险复位
       // 保险：若浏览器未派发合成 click，400ms 后自动复位，避免吞掉下一次正常点击
-      setTimeout(() => { longPressFired = false }, 400)
+      longPressFiredTimer = setTimeout(() => { longPressFired = false; longPressFiredTimer = null }, 400)
       if (navigator.vibrate) navigator.vibrate(15) // 震动反馈，提示菜单已弹出
       showContextMenu({ preventDefault: () => {}, clientX: info.x, clientY: info.y }, info.file)
     }, LONG_PRESS_DELAY)
@@ -1904,322 +1819,34 @@
     }
   }
 
-  function normalizeUploadPath(path) {
-    return String(path || '')
-      .replace(/\\/g, '/')
-      .split('/')
-      .filter((part) => part && part !== '.' && part !== '..')
-      .join('/')
-  }
-
+  // 上传队列的实现见 lib/workspace-upload-queue.svelte.js；下面几个只是把面板事件接过去，
+  // 让模板里的调用点保持不变。进度与状态文案留在组件里：前者是读队列状态、后者是 i18n。
   function makeUploadEntries(files, useRelativePath = false, targetDirPath = currentPath) {
-    // target_dir_path 已作为 base_dir 发送到后端，target_path 只需文件名即可
-    if (!isAllowedFileArea(targetDirPath)) return []
-    return files.map((file) => {
-      const relativeName = useRelativePath && file.webkitRelativePath ? file.webkitRelativePath : file.name
-      return {
-        file,
-        targetPath: normalizeUploadPath(relativeName),
-      }
-    }).filter((entry) => entry.targetPath)
+    return upload.makeEntries(files, useRelativePath, targetDirPath)
   }
 
   async function enqueueUploads(entries, targetDirPath = currentPath) {
-    if (!workspacePath || !isAllowedFileArea(targetDirPath)) return
-    const tasks = entries.map((entry) => ({
-      client_id: `${Date.now()}-${Math.random().toString(16).slice(2)}`,
-      upload_id: null,
-      file: entry.file,
-      file_name: entry.file.name,
-      file_size: entry.file.size,
-      target_dir_path: targetDirPath,
-      target_path: entry.targetPath,
-      chunks: [],
-      status: 'queued',
-      error: '',
-      parallel_max_threads: 1,
-    }))
-    uploadTasks = [...uploadTasks, ...tasks]
-    if (!uploadQueueRunning) runUploadQueue()
-  }
-
-  async function runUploadQueue() {
-    uploadQueueRunning = true
-    try {
-      while (true) {
-        const task = uploadTasks.find((item) => item.status === 'queued')
-        if (!task) break
-        await startUploadTask(task)
-      }
-    } finally {
-      uploadQueueRunning = false
-    }
-  }
-
-  function refreshUploads() {
-    uploadTasks = [...uploadTasks]
-  }
-
-  async function startUploadTask(task) {
-    try {
-      task.status = 'initializing'
-      task.error = ''
-      refreshUploads()
-      const init = await wsApi.uploadInit({
-        workspace_id: 'default',
-        file_name: task.file_name,
-        file_size: task.file_size,
-        target_dir_path: task.target_dir_path,
-        target_path: task.target_path,
-      })
-      task.upload_id = init.upload_id
-      task.parallel_max_threads = init.parallel_max_threads || 1
-      task.chunks = init.chunks.map((chunk) => ({
-        ...chunk,
-        file_size: task.file_size,
-        uploaded: 0,
-        status: 'pending',
-        request: null,
-      }))
-      refreshUploads()
-
-      if (task.chunks.length > 0) {
-        const completed = await uploadPendingChunks(task)
-        if (!completed) return
-      }
-      if (task.status === 'paused' || task.status === 'cancelled') return
-
-      task.status = 'completing'
-      refreshUploads()
-      try {
-        await wsApi.uploadComplete(task.upload_id)
-      } catch (err) {
-        if (isMissingChunksError(err)) {
-          if (!(await healMissingChunks(task, err))) return
-        } else if (!(await recoverCompletedUpload(task, err))) return
-      }
-      task.status = 'completed'
-      task.chunks.forEach((chunk) => {
-        chunk.uploaded = chunk.size
-        chunk.status = 'completed'
-      })
-      refreshUploads()
-      if (pathsEqual(currentPath, task.target_dir_path)) loadFiles(currentPath)
-      await refreshTreeNodeChildren(task.target_dir_path)
-    } catch (err) {
-      if (err?.name === 'AbortError' || task.status === 'paused' || task.status === 'cancelled') return
-      task.status = 'failed'
-      task.error = err.message || String(err)
-      refreshUploads()
-    }
-  }
-
-  async function uploadPendingChunks(task) {
-    task.status = 'uploading'
-    refreshUploads()
-    const pending = task.chunks.filter((chunk) => chunk.status !== 'completed')
-    try {
-      // The plan is size-driven (one chunk per parallel_size bytes), so a big
-      // file can hold dozens of chunks; upload/init's parallel_max_threads is
-      // the concurrency ceiling to respect.
-      await mapWithConcurrency(pending, (chunk) => uploadChunk(task, chunk), task.parallel_max_threads || 1)
-      return true
-    } catch (err) {
-      if (err?.name === 'AbortError' || task.status === 'paused' || task.status === 'cancelled') {
-        return false
-      }
-      task.status = 'failed'
-      task.error = err.message || String(err)
-      refreshUploads()
-      return false
-    }
-  }
-
-  async function uploadChunk(task, chunk) {
-    if (task.status === 'paused' || task.status === 'cancelled') return
-    chunk.status = 'uploading'
-    chunk.uploaded = 0
-    const body = task.file.slice(chunk.offset, chunk.offset + chunk.size)
-    const attempt = () => wsApi.uploadChunk(task.upload_id, chunk, body, (uploaded) => {
-      chunk.uploaded = uploaded
-      refreshUploads()
-    })
-    chunk.request = attempt()
-    refreshUploads()
-    try {
-      await chunkRequestPromise(chunk.request)
-    } catch (err) {
-      // One retry for transient failures (network errors, 5xx, timeouts):
-      // over a tunnel the response can be lost while the child already
-      // wrote the chunk, and a duplicate PUT is idempotent server-side.
-      if (!isTransientUploadError(err) || task.status === 'paused' || task.status === 'cancelled') {
-        throw err
-      }
-      await new Promise((resolve) => setTimeout(resolve, 1000))
-      if (task.status === 'paused' || task.status === 'cancelled') return
-      chunk.status = 'uploading'
-      chunk.uploaded = 0
-      refreshUploads()
-      chunk.request = attempt()
-      await chunkRequestPromise(chunk.request)
-    }
-    chunk.uploaded = chunk.size
-    chunk.status = 'completed'
-    chunk.request = null
-    refreshUploads()
-  }
-
-  /**
-   * Self-heal a complete that failed with "some chunks are missing".
-   *
-   * A flaky link (mobile networks retransmit chunk PUTs; a remote child
-   * running an older backend may let a retransmitted PUT reset an
-   * already-uploaded chunk's state) can leave the server missing chunks the
-   * client already uploaded. The file data is still local, so re-PUT exactly
-   * the reported missing chunks (all of them when the backend does not
-   * report which) and retry complete once.
-   *
-   * @returns {Promise<boolean>} true when complete succeeded after healing;
-   *   false when the task is paused/cancelled or the re-upload failed (the
-   *   task is already marked failed by uploadPendingChunks).
-   */
-  async function healMissingChunks(task, err) {
-    const ids = missingChunkIds(err)
-    const missingChunks = ids
-      ? task.chunks.filter((chunk) => ids.includes(chunk.parallel_id))
-      : task.chunks
-    for (const chunk of missingChunks) {
-      chunk.status = 'pending'
-      chunk.uploaded = 0
-    }
-    refreshUploads()
-    const completed = await uploadPendingChunks(task)
-    if (!completed) return false
-    if (task.status === 'paused' || task.status === 'cancelled') return false
-    task.status = 'completing'
-    refreshUploads()
-    await wsApi.uploadComplete(task.upload_id)
-    return true
-  }
-
-  /**
-   * Recover from a complete failure that is NOT a missing-chunks verdict
-   * (5xx / timeout / network error / even a 404).  Over a tunnel the child
-   * may already have finished the merge -- file renamed into place and the
-   * upload state popped -- while the response was lost or delayed behind the
-   * connection.  Retrying the complete is safe: if the upload is still
-   * pending it completes it; if the state is gone (404) the file itself is
-   * the source of truth, so verify it landed and treat that as success.
-   *
-   * @returns {Promise<boolean>} true when the upload is confirmed done
-   */
-  async function recoverCompletedUpload(task, firstErr) {
-    await new Promise((resolve) => setTimeout(resolve, 2000))
-    if (task.status === 'paused' || task.status === 'cancelled') return false
-    let retryErr = null
-    try {
-      await wsApi.uploadComplete(task.upload_id)
-      return true
-    } catch (err) {
-      retryErr = err
-    }
-    if (retryErr?.status !== 404) throw retryErr
-    return await uploadLanded(task)
-  }
-
-  /** Did the file actually appear in its target directory (name + size)? */
-  async function uploadLanded(task) {
-    try {
-      const base = String(task.target_path || task.file_name).replace(/\\/g, '/').split('/').pop()
-      const data = await wsApi.list(task.target_dir_path, 1, 500, true, { nameFilter: base })
-      return fileLanded(data?.files, base, task.file_size)
-    } catch {
-      return false
-    }
+    await upload.enqueue(entries, targetDirPath)
   }
 
   function pauseUpload(task) {
-    task.status = 'paused'
-    for (const chunk of task.chunks) {
-      if (chunk.status === 'uploading') {
-        chunk.request?.abort?.()
-        chunk.status = 'paused'
-      }
-    }
-    refreshUploads()
+    upload.pause(task)
   }
 
-  async function resumeUpload(task) {
-    if (!task.upload_id) {
-      task.status = 'queued'
-      refreshUploads()
-      if (!uploadQueueRunning) runUploadQueue()
-      return
-    }
-    for (const chunk of task.chunks) {
-      if (chunk.status !== 'completed') {
-        chunk.status = 'pending'
-        chunk.uploaded = 0
-      }
-    }
-    const completed = await uploadPendingChunks(task)
-    if (!completed) return
-    task.status = 'completing'
-    refreshUploads()
-    try {
-      try {
-        await wsApi.uploadComplete(task.upload_id)
-      } catch (err) {
-        // A task that already failed with "some chunks are missing" (e.g.
-        // before the client-side healing existed) heals on retry the same
-        // way; other failures get the lost-response recovery (the child may
-        // have finished the merge while the response never arrived).
-        if (isMissingChunksError(err)) {
-          if (!(await healMissingChunks(task, err))) return
-        } else if (!(await recoverCompletedUpload(task, err))) return
-      }
-      task.status = 'completed'
-      refreshUploads()
-      if (pathsEqual(currentPath, task.target_dir_path)) loadFiles(currentPath)
-      await refreshTreeNodeChildren(task.target_dir_path)
-    } catch (err) {
-      task.status = 'failed'
-      task.error = err.message || String(err)
-      refreshUploads()
-    }
+  function resumeUpload(task) {
+    upload.resume(task)
   }
 
-  async function cancelUpload(task) {
-    task.status = 'cancelled'
-    for (const chunk of task.chunks) {
-      chunk.request?.abort?.()
-    }
-    refreshUploads()
-    if (task.upload_id) {
-      try {
-        await wsApi.uploadCancel(task.upload_id)
-      } catch (err) {
-        console.warn('Failed to cancel upload:', err)
-      }
-    }
-    uploadTasks = uploadTasks.filter((item) => item.client_id !== task.client_id)
+  function cancelUpload(task) {
+    upload.cancel(task)
   }
 
   function retryUpload(task) {
-    task.status = task.upload_id ? 'paused' : 'queued'
-    task.error = ''
-    if (!task.upload_id) {
-      refreshUploads()
-      if (!uploadQueueRunning) runUploadQueue()
-      return
-    }
-    resumeUpload(task)
+    upload.retry(task)
   }
 
   function getUploadProgress(task) {
-    if (task.file_size === 0) return 100
-    const uploaded = task.chunks.reduce((sum, chunk) => sum + Math.min(chunk.uploaded || 0, chunk.size || 0), 0)
-    return Math.min(100, Math.floor((uploaded / task.file_size) * 100))
+    return upload.progressOf(task)
   }
 
   function getUploadStatusLabel(task) {
@@ -2487,8 +2114,11 @@
 
     <!-- 主体区域 -->
     <div class="panel-body" class:tree-open={treeOpen}>
-      <!-- 移动端：目录树浮层遮罩（点击关闭；桌面端隐藏） -->
-      <div class="tree-backdrop" onclick={() => treeOpen = false}></div>
+      <!-- 移动端：目录树浮层遮罩（点击关闭；桌面端隐藏）。它本质是一个「关掉浮层」的
+           控件，所以补齐 role/tabindex/键盘事件，而不是只有鼠标一条路（FE-09 a11y）。 -->
+      <div class="tree-backdrop" role="button" tabindex="0" aria-label={t('close')}
+           onclick={() => treeOpen = false}
+           onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); treeOpen = false } }}></div>
       <!-- 左侧：文件列表 -->
       <div class="panel-left">
         {#if error}
@@ -2635,10 +2265,16 @@
 
       <!-- 右侧：目录树 -->
       <div class="panel-right">
-        <div class="tree-container">
+        <div class="tree-container" role="tree">
           {#each treeNodes as node (node.path)}
+            <!-- treeitem 需要 tabindex：Tab 焦点仍在节点内的按钮上，节点本身只让程序
+                 （键盘导航 / 拖放目标）定位它，所以给 -1 而不是 0 -->
             <div 
               class="tree-node"
+              role="treeitem"
+              aria-level={node.depth + 1}
+              tabindex="-1"
+              aria-selected={pathsEqual(currentPath, node.path)}
               class:active={pathsEqual(currentPath, node.path)}
               class:workspace={node.isWorkspace}
               class:drop-target={dragState.isDragging && pathsEqual(dragState.dropTargetPath, node.path)}
@@ -2685,6 +2321,7 @@
         <DownloadProgress
           visible={previewDownload.visible}
           loading={previewDownload.loading}
+          done={previewDownload.done}
           received={previewDownload.received}
           total={previewDownload.total}
           ariaLabel="Loading file preview"
@@ -2774,6 +2411,10 @@
         {:else if previewFile.is_video}
           <div class="preview-content">
             {#if previewObjectUrl}
+              <!-- 字幕轨只能由文件自己带着，本地文件预览没有这个信息，塞一个空的
+                   <track kind="captions"> 只会让读屏以为有字幕（FE-09：这条告警按
+                   「判定后豁免」处理，其余 a11y 告警都是真修）。 -->
+              <!-- svelte-ignore a11y_media_has_caption -->
               <video src={previewObjectUrl} controls></video>
             {/if}
           </div>
@@ -2783,6 +2424,7 @@
           <DocumentPreview file={previewFile} url={wsApi.content(previewFile.path, false)} />
         {:else if previewFile.is_text}
           <!-- md-view：嵌入内容（代码块/mermaid/数学）样式来自共享的 lib/markdown.css -->
+          <!-- eslint-disable-next-line svelte/no-at-html-tags --><!-- 已核实消毒/构造：renderPreviewHtml()：markdown 走 renderMarkdown（DOMPurify），代码走 highlightByLines，纯文本走 escapeHtml —— 三条分支都不放行原始 HTML -->
           <div class="text-preview md-view" bind:this={textPreviewEl}>{@html renderPreviewHtml(previewContent, previewFile.name, previewFile.forcePlainText, previewFile.path)}</div>
         {/if}
       </div>
@@ -2793,9 +2435,13 @@
 {#if contextMenu.visible}
   {@const menuFile = contextMenu.file}
   {@const isMulti = selectedFiles.size > 1 && selectedFiles.has(menuFile?.path)}
-  <div class="context-menu-backdrop" onmousedown={handleBackdropMousedown} ontouchstart={() => { suppressMenuRelease = false }}></div>
+  <!-- 遮罩只负责「按在菜单外就收起」，键盘关掉菜单走的是菜单项自己的焦点/Escape，
+       所以它按呈现层对待（role=presentation），不再伪装成静态 div（FE-09 a11y） -->
+  <div class="context-menu-backdrop" role="presentation" onmousedown={handleBackdropMousedown} ontouchstart={() => { suppressMenuRelease = false }}></div>
   <div
     class="context-menu"
+    role="menu"
+    tabindex="-1"
     style="left: {contextMenu.x}px; top: {contextMenu.y}px"
     onmousedowncapture={(e) => { if (suppressMenuRelease) { e.stopPropagation(); e.preventDefault() } }}
     onmousedown={(e) => e.stopPropagation()}
