@@ -826,7 +826,8 @@ def assemble_agent_context(
 
 
 # ---------------------------------------------------------------------------
-# Public generator interface (the unified future path)
+# Public generator interface (the unified future path): multi-agent parallel
+# orchestration, as a generator of Messages
 # ---------------------------------------------------------------------------
 
 
@@ -862,6 +863,19 @@ def run_group_chat_stream_gen(
     (``merge_stream_messages``) exactly as the handler does before writing
     conversation.json.
 
+    报告 §4 R11 说这里是「20 参转手」：以前有一个薄的公开入口，把实现函数的
+    19 个 keyword-only 参数原样转手（公开签名 + 转发调用 + 实现签名 = 同一份
+    清单三份，加参数时漏掉任何一处都会**静默丢掉**一个参数）。消掉重复的方式是
+    **把实现搬进门面这个名字里**：签名只有这一份，零转手。报告建议的
+    ``dataclass`` / ``**kwargs`` 收口**没有采用** —— 那会让公开签名退化成
+    ``(**kwargs)``，``inspect.signature`` / ``help()`` / IDE 补全都看不到参数名与
+    默认值，正是这一轮要避免的事（守卫见
+    ``tests/test_group_chat_entry_signature.py``）。
+
+    全部参数是 keyword-only：调用点写错参数名会在**调用点**立刻 TypeError
+    （这是 generator function，参数绑定在调用时完成，body 才推迟到第一次
+    ``next()``）。
+
     Args:
         sse_callback: Optional callback retained for self-managing tools such
             as delegate/talk_to, which emit nested stream frames directly.
@@ -890,70 +904,9 @@ def run_group_chat_stream_gen(
             rewrite history that the pause already froze.
 
     Yields:
-        Message objects tagged with ``agent_id`` and ``name``.
-    """
-    yield from _run_group_chat_stream_gen(
-        runtime=runtime,
-        mentioned_agent_ids=mentioned_agent_ids,
-        all_agent_ids=all_agent_ids,
-        original_messages=original_messages,
-        base_request=base_request,
-        cancel_event=cancel_event,
-        sse_callback=sse_callback,
-        sse_heartbeat=sse_heartbeat,
-        context_manager=context_manager,
-        session_id=session_id,
-        agent_manager=agent_manager,
-        model_id=model_id,
-        tool_ids=tool_ids,
-        session_ready=session_ready,
-        max_rounds=max_rounds,
-        interject_gate=interject_gate,
-        boundary_gate=boundary_gate,
-        close_gate=close_gate,
-        exit_state=exit_state,
-        initial_turns=initial_turns,
-    )
-
-
-# ---------------------------------------------------------------------------
-# Multi-agent parallel orchestration (generator version)
-# ---------------------------------------------------------------------------
-
-
-def _run_group_chat_stream_gen(
-    *,
-    runtime,
-    mentioned_agent_ids: list[str],
-    all_agent_ids: list[str],
-    original_messages: list[Message],
-    base_request: InferenceRequest,
-    cancel_event,
-    sse_callback,
-    sse_heartbeat=None,
-    context_manager,
-    session_id: str,
-    agent_manager,
-    model_id: str,
-    tool_ids: list[str],
-    session_ready: Optional[Callable[[], bool]] = None,
-    max_rounds: int = 5,
-    interject_gate=None,
-    boundary_gate=None,
-    close_gate=None,
-    exit_state: Optional[dict] = None,
-    initial_turns: Optional[list] = None,
-) -> Generator[Message, None, None]:
-    """Execute group chat inference as a generator of Messages.
-
-    Yields each Message as it becomes available from the parallel agent
-    runners, allowing the caller (handler) to do unified SSE writing and
-    incremental persistence without needing a callback.
-
-    Yields:
-        Message objects as they are produced by each agent's infer_stream.
-        Each message is tagged with ``agent_id`` and ``name``.
-        The final yield is always a ``usage`` message if any exists.
+        Message objects tagged with ``agent_id`` and ``name``, as they are
+        produced by each agent's ``infer_stream``.  The final yield is always
+        a ``usage`` message if any exists.
     """
     # Group-chat agents run in dedicated worker threads.  Capture the HTTP
     # thread's complete request context before entering those workers; otherwise
@@ -1183,7 +1136,8 @@ def _run_group_chat_stream_gen(
             with any @-mentions found in the *merged* (post-_flush_asst)
             collected messages, so the main round loop can correctly detect
             mentions across chunk boundaries."""
-            nonlocal existing_turns
+            # No ``nonlocal``: this scope only reads ``existing_turns`` and
+            # appends to it -- the rebinding happens in the enclosing round loop.
             set_request_context(context_manager=context_manager,
                                 session_id=session_id,
                                 agent_manager=agent_manager,
@@ -1562,10 +1516,13 @@ def _run_group_chat_stream_gen(
 
         remaining = _agent_count
         completed_agent_ids: set[str] = set()
+        # ``remaining`` is the only loop counter: a heartbeat timeout leaves it
+        # untouched and the outer while simply polls again.  (An older
+        # ``got_any`` flag tracked "did this poll see a frame?" without any
+        # reader, which made the keep-alive path look like it depended on it.)
         while remaining > 0:
             # Collect messages from queue until an agent finishes or
             # we hit the heartbeat interval (for keep-alive).
-            got_any = False
             while True:
                 try:
                     event_agent_id, msg = _msg_queue.get(
@@ -1583,7 +1540,6 @@ def _run_group_chat_stream_gen(
                     break
                 else:
                     if isinstance(msg, _NestedStreamFrame):
-                        got_any = True
                         if sse_callback is not None:
                             try:
                                 sse_callback(msg.frame)
@@ -1595,10 +1551,7 @@ def _run_group_chat_stream_gen(
                         if event_agent_id not in completed_agent_ids:
                             completed_agent_ids.add(event_agent_id)
                             remaining -= 1
-                        if remaining <= 0:
-                            got_any = True
                         break
-                    got_any = True
                     round_collected.append(msg)
                     yield msg
                     # The caller (handler) has now appended and incrementally persisted
