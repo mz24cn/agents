@@ -1,7 +1,7 @@
 <script>
   import { onMount, onDestroy, setContext, untrack } from 'svelte'
   import { writable } from 'svelte/store'
-  import { inferStream, abortInferStream, interjectInfer, getPauseStatus, subscribeSessionEvents, subscribeSessionStream, isSessionStreamWatched, setStreamReconcileHook, agents as agentsApi, sessions as sessionsApi, remoteEnv as remoteEnvApi } from '../../lib/api.js'
+  import { inferStream, abortInferStream, interjectInfer, getPauseStatus, subscribeSessionEvents, subscribeSessionStream, isSessionStreamWatched, setStreamReconcileHook, agents as agentsApi, sessions as sessionsApi, terminals as terminalsApi } from '../../lib/api.js'
   import { catalog, loadAgents, loadTools, loadEnvVars, refreshAgents } from '../../lib/catalog-state.svelte.js'
   import ModelSelector from './ModelSelector.svelte'
   import ToolSelector from './ToolSelector.svelte'
@@ -21,7 +21,6 @@
   import { createStreamFrameBatcher as createSharedFrameBatcher } from '../../lib/stream-batcher.js'
   import AskUserDialog from './AskUserDialog.svelte'
   import {
-    askUserRequest,
     clientToolCallFrames,
     clientToolDefinitions,
     clientToolNames,
@@ -31,7 +30,8 @@
     pickUnansweredClientCalls,
     runClientToolCall,
   } from '../../lib/client-tools.js'
-  import { assistantIndexForToolCall, insertToolMessage } from '../../lib/stream-tool-placement.js'
+  import { getMessageAgentId } from '../../lib/stream-tool-messages.js'
+  import { applyToolFrame } from '../../lib/stream-tool-frames.js'
   import {
     attachCompressionFrame,
     compressionFrameFromEvent,
@@ -531,7 +531,6 @@
   })
   let collapsedGroups = $derived(sessionStore[storeKey(sessionId)]?.collapsedGroups ?? new Set())
 
-  let isGroupChat = $derived(selectedAgentIds.length > 1)
   let retryAssistantIndex = $derived.by(() => {
     if (isStreaming) return -1
     const idx = messages.length - 1
@@ -551,6 +550,12 @@
   // Terminal state: sessionId -> { ref, status }
   // Terminal sessionId == Chat sessionId
   let terminals = $state(new Map())
+  // Terminal 的组件实例引用单独按 sessionId 存一份，不塞进 terminals 的条目里。
+  // 原因一：bind:this 需要一个可追踪的属性宿主，绑到 Map 条目的属性上 Svelte 会报
+  // 运行时告警 binding_property_non_reactive（审计 §10 P1-11 点名的 ChatPage bind:this）。
+  // 原因二：「实例引用」和「终端元数据(chain/status)」生命周期不同 —— destroy 时引用要
+  // 按 id 收回，元数据要留到动画/重开逻辑跑完，混在一个对象里容易留下悬挂组件引用。
+  let terminalRefs = $state({})
   let terminalVisible = $state(false)  // Whether current session's terminal is shown
 
   // Which environment / workspace a session's terminal belongs to — per
@@ -696,6 +701,9 @@
   })
 
   // 切换当前会话时清除 logDirLocalMode：文件管理器回到当前会话绑定环境
+  // 上一会话 id 的「初始值就是当前会话」正是想要的：下面 $effect 里比较的是变化，
+  // 不是当前值。改成 $derived 会让比较恒等、清不掉 logDir 的本地模式。
+  // svelte-ignore state_referenced_locally
   let lastLogDirModeSessionId = sessionId
   $effect(() => {
     if (sessionId !== lastLogDirModeSessionId) {
@@ -748,14 +756,15 @@
     })
     if (!existing) {
       terminals = new Map(terminals).set(sid, {
-        ref: null,
         chain: plan.chain || [],
         status: { connected: false, error: null, loading: true, terminalId: null }
       })
     } else if (plan.chain) {
       terminals = new Map(terminals).set(sid, { ...existing, chain: plan.chain })
     }
-    if (plan.runNow) existing.ref?.runChain?.(plan.runNow)
+    // 实例引用查 terminalRefs：新建终端时 existing 还是 undefined，原先的 existing.ref
+    // 会直接 TypeError；这一版按 id 查宿主，缺实例就是静默跳过（组件还没挂载）。
+    if (plan.runNow) terminalRefs[sid]?.runChain?.(plan.runNow)
     // If opening terminal for current session, show it.
     // Use untrack() to avoid making sessionId a dependency of the caller
     // effect (line 67), which would otherwise re-fire on every session switch.
@@ -796,10 +805,12 @@
 
   function destroyTerminal(sid, envIdOverride = null) {
     if (!sid) return
-    // Call Terminal component's destroy to prevent auto-reconnect
-    const termData = terminals.get(sid)
-    if (termData?.ref?.destroy) {
-      termData.ref.destroy()
+    // Call Terminal component's destroy to prevent auto-reconnect.
+    // 实例引用查 terminalRefs（见声明处）：这里必须真的调到 destroy()，它把 destroyed=true
+    // 提前置上，组件从 Map 里移除、卸载之前那些 $effect/重连不会再抢一次通道。
+    const termRef = terminalRefs[sid]
+    if (termRef?.destroy) {
+      termRef.destroy()
     }
     // 销毁执行环境侧的终端会话（本地=母端；远程=该会话绑定的子端，终端运行在子端）。
     // 按会话查环境而不是看当前激活绑定：后台会话的终端同样属于它自己的环境。
@@ -812,12 +823,19 @@
     // 再起一个 shell。会话绑定到子环境时母端注册表里没有这条 PTY，请求会 404，
     // 但标记照样被清 —— 它本来就是母端这份 conversation.json 的事（见
     // runtime/handler_base.py 的 _handle_delete_terminal）。
-    fetch(`/v1/terminals/${encodeURIComponent(sid)}`, { method: 'DELETE' })
-      .catch(err => console.warn('Failed to delete terminal:', err))
+    terminalsApi.remove(sid)
+      .catch(err => {
+        // 会话绑定子环境时母端注册表里没有这条 PTY → 404，标记照样被清，不是错误；
+        // 裸 fetch 时代不检查状态所以天然安静，换成 request() 后要自己把这档滤掉。
+        if (err?.status === 404) return
+        console.warn('Failed to delete terminal:', err)
+      })
     // Remove from local state
     const newTerminals = new Map(terminals)
     newTerminals.delete(sid)
     terminals = newTerminals
+    // 实例引用按 id 一并收回：Map 里的元数据删了，组件实例不能在页面状态里悬挂着。
+    delete terminalRefs[sid]
     // If destroying current session's terminal, hide it
     if (sid === sessionId) {
       terminalVisible = false
@@ -905,8 +923,6 @@
   // true: retain the original detailed per-message rendering;
   // false/default: use the compact agent-block rendering.
   let displayMessageDetails = $state(false)
-  // 选中的文件列表（用于输入框）
-  let selectedWorkspaceFiles = $state([])
   // 工作区是否为自定义路径（不等于默认路径，且默认路径已知）
   // Ensure trailing slash for display so that root paths like "D:\" or "/root"
   // render with a trailing separator. We preserve the OS-native separator
@@ -963,7 +979,6 @@
   // AI代理选择器状态
   let agentList = $derived(catalog.agents.items)
   let selectedAgentIds = $state(JSON.parse(localStorage.getItem('chat_selected_agents') ?? '[]'))
-  let selectedAgentId = $derived(selectedAgentIds.length === 1 ? selectedAgentIds[0] : '') // 向后兼容单选场景
   let loadingAgents = $derived(catalog.agents.loading && !catalog.agents.loaded)
 
   // ── 执行环境（远程执行 / remote execution）────────────────────────────
@@ -976,7 +991,6 @@
 
   // 简化设计：工具清单无论本地/远程执行都只取母环境（catalog），切换执行
   // 环境不改变工具选择，浏览器也无需直连子端拉 /v1/tools。
-  let isRemoteMode = $derived(!!selectedRemoteEnvId && !!remoteExecution.env)
   let selectedRemoteEnv = $derived(remoteEnvs.find(e => e.id === selectedRemoteEnvId) || null)
   // 显示名：title [id]，无标题时只显示 id。id 放最后，移动端按钮宽度受限时先露出可区分的标题，
   // 而不是所有环境雷同的 id 前缀（如 http://172.28.x.x:port）
@@ -1126,7 +1140,6 @@
   }
 
   function handleSelectFiles(files) {
-    selectedWorkspaceFiles = files
     // 将文件路径添加到输入框，使用 <file> 标签避免和前后文本粘连，后端会解析该标签
     const fileRefs = files.map(f => `<file>${f.relative_path}</file>`).join(' ')
     inputText = inputText ? `${inputText} ${fileRefs}` : fileRefs
@@ -1702,34 +1715,6 @@
     // 同步），或收尾竞态 — 保持 UI 现状，用户可重试。
   }
 
-  function getToolUseId(msg) {
-    return msg?.tool_use_id || null
-  }
-
-  function getMessageAgentId(msg) {
-    return msg?.agent_id || msg?.assistant_id || null
-  }
-
-  function findAssistantIndexForToolCall(messages, toolUseId) {
-    return assistantIndexForToolCall(messages, toolUseId)
-  }
-
-  function resolveToolOwnerAgentId(msg, messages) {
-    const explicit = getMessageAgentId(msg)
-    if (explicit) return explicit
-    const assistantIndex = findAssistantIndexForToolCall(messages, getToolUseId(msg))
-    return assistantIndex >= 0 ? getMessageAgentId(messages[assistantIndex]) : null
-  }
-
-  function normalizeToolMessage(msg, overrides = {}) {
-    const toolUseId = getToolUseId(msg) || getToolUseId(overrides)
-    return {
-      ...msg,
-      ...overrides,
-      ...(toolUseId ? { tool_use_id: toolUseId } : {}),
-    }
-  }
-
   function onStreamMsg(msg, aIdxRef, pendingFirstUserMsg, wasNewSession = false, keyRef, sourceLabels = null) {
     streamUiDebug('apply_begin', {
       storeKey: keyRef.key,
@@ -1899,151 +1884,18 @@
         store.messages = u
       }
     } else if (msg.role === 'tool') {
-      // Another client of this session answered a client-side call (the result
-      // frame is brokered to everyone, including the clients that cannot run
-      // the tool). A question still queued here is stale: it asks the user for
-      // a decision that is already made, and answering it would put a second
-      // result on a call that has one.
-      const answeredCallId = getToolUseId(msg) || msg.tool_call_id
-      if (answeredCallId) {
-        const sid = keyRef.key === '__new__' ? sessionId : keyRef.key
-        if (questionLedger.settleExternallyAnswered(sid, answeredCallId)) askUserBump()
-      }
-
-      // Formal/streaming tool frames should already carry the caller's
-      // agent_id. Recover it from the declaring assistant call for older or
-      // partially replayed streams, so concurrent agents cannot steal each
-      // other's tool card or reset the wrong assistant route.
-      const toolOwnerAgentId = resolveToolOwnerAgentId(msg, msgs)
-      if (toolOwnerAgentId && !getMessageAgentId(msg)) {
-        msg = { ...msg, agent_id: toolOwnerAgentId }
-      }
-      if (msg.streaming === true) {
-        const delta = msg.delta || ''
-        const tcId = getToolUseId(msg)
-        const isTalkTo = msg.name === 'talk_to'
-        const existingIdx = tcId
-          ? msgs.findLastIndex(m => m.role === 'tool' && getToolUseId(m) === tcId)
-          : -1
-
-        if (isTalkTo && msg.target_agent_id) {
-          // talk_to delta: the outer tool message belongs to the caller
-          // (msg.agent_id), while each streamed child reply is keyed by its
-          // explicit target_agent_id.
-          const agentKey = msg.target_agent_id
-          const subMessage = {
-            agent_id: agentKey,
-            agent_nickname: msg.target_agent_nickname || agentKey,
-            content: delta,
-            streaming: true,
-          }
-          if (existingIdx >= 0) {
-            const arr = [...msgs]
-            const existing = arr[existingIdx]
-            const subMsgs = { ...(existing.sub_messages || {}) }
-            const prev = subMsgs[agentKey]
-            subMsgs[agentKey] = {
-              ...subMessage,
-              content: (prev?.content || '') + delta,
-            }
-            arr[existingIdx] = normalizeToolMessage(msg, {
-              ...existing,
-              content: (existing.content || '') + delta,
-              streaming: true,
-              sub_messages: subMsgs,
-            })
-            store.messages = arr
-          } else {
-            store.messages = insertToolMessage(msgs, normalizeToolMessage(msg, {
-              role: 'tool',
-              name: msg.name || '',
-              content: delta,
-              streaming: true,
-              sub_messages: { [agentKey]: subMessage },
-            }), tcId)
-          }
-        } else if (existingIdx >= 0) {
-          // delegate / legacy tool streaming: concatenate to content
-          const arr = [...msgs]
-          const newMsg = normalizeToolMessage(msg, { ...arr[existingIdx] })
-          newMsg.content = (arr[existingIdx].content || '') + delta
-          arr[existingIdx] = newMsg
-          store.messages = arr
-        } else {
-          store.messages = insertToolMessage(msgs, normalizeToolMessage(msg, {
-            role: 'tool',
-            name: msg.name || '',
-            content: delta,
-            streaming: true,
-          }), tcId)
-        }
-        // 流式帧不重置 aIdxRef，让 assistant 消息继续累积
-      } else if (msg.streaming === false) {
-        // delegate / talk_to 结束帧：标记流式消息框已完成
-        const tcId = getToolUseId(msg)
-        const existingIdx = tcId
-          ? msgs.findLastIndex(m => m.role === 'tool' && getToolUseId(m) === tcId)
-          : -1
-        if (existingIdx >= 0) {
-          const arr = [...msgs]
-          const existing = arr[existingIdx]
-          const newMsg = normalizeToolMessage(msg, { ...existing, streaming: false })
-          if (msg.content) {
-            newMsg.content = msg.content
-          }
-          // For talk_to, finalize all sub_messages as well
-          if (existing.sub_messages) {
-            const finalized = {}
-            for (const [k, v] of Object.entries(existing.sub_messages)) {
-              finalized[k] = { ...v, streaming: false }
-            }
-            newMsg.sub_messages = finalized
-          }
-          arr[existingIdx] = newMsg
-          store.messages = arr
-        } else if (msg.content) {
-          store.messages = [...msgs, normalizeToolMessage(msg, { role: 'tool' })]
-        }
-        aIdxRef.value = -1
-        // Group-chat: reset per-agent index so next assistant frame creates new bubble
-        if (aIdxRef.groupMode) {
-          const agId = msg.agent_id || msg.assistant_id
-          if (agId) delete aIdxRef.groupMap[agId]
-        }
-      } else {
-        // Formal tool result. Self-streaming tools already have a temporary
-        // message with this tool_use_id, so finalize it in place.
-        const tcId = getToolUseId(msg)
-        const existingIdx = tcId
-          ? msgs.findLastIndex(m => m.role === 'tool' && getToolUseId(m) === tcId)
-          : -1
-        if (existingIdx >= 0) {
-          const arr = [...msgs]
-          const existing = arr[existingIdx]
-          let subMessages = existing.sub_messages
-          if (subMessages) {
-            subMessages = Object.fromEntries(
-              Object.entries(subMessages).map(([key, value]) => [key, { ...value, streaming: false }])
-            )
-          }
-          arr[existingIdx] = normalizeToolMessage(msg, {
-            ...existing,
-            ...msg,
-            role: 'tool',
-            streaming: false,
-            ...(subMessages ? { sub_messages: subMessages } : {}),
-          })
-          store.messages = arr
-        } else {
-          store.messages = insertToolMessage(msgs, normalizeToolMessage(msg, { role: 'tool' }), tcId)
-        }
-        aIdxRef.value = -1
-        // Group-chat: reset per-agent index
-        if (aIdxRef.groupMode) {
-          const agId = msg.agent_id || msg.assistant_id
-          if (agId) delete aIdxRef.groupMap[agId]
-        }
-      }
+      // 工具帧怎么并进消息列表（增量累加 / talk_to 子回复 / 收尾 / 群聊游标重置）整块在
+      // lib/stream-tool-frames.js：语义逐条照搬，脱离 ChatPage 即可单测。这里只注入
+      // 「哪条会话、写到哪个 store、assistant 游标怎么重置、别端已答的问题怎么撤」。
+      applyToolFrame(msg, {
+        msgs,
+        store,
+        aIdxRef,
+        sessionKey: keyRef.key,
+        sessionIdOf: (key) => (key === '__new__' ? sessionId : key),
+        settleExternallyAnswered: (sid, callId) => questionLedger.settleExternallyAnswered(sid, callId),
+        onSettled: () => askUserBump(),
+      })
     } else if (msg.role === 'system') {
       if (aIdxRef.groupMode) {
         // Group-chat: system messages don't affect per-agent routing
@@ -2329,16 +2181,28 @@
     return err?.status === 409 && err?.code === 'JournalWorkspaceMismatch'
   }
 
-  async function confirmRevoke() {
-    if (!sessionId || !revokeConfirm) return
-    const timestamp = revokeConfirm.timestamp
-    revokeConfirm = null
+  /**
+   * 撤销入口收敛：首弹确认（普通撤销 / 保留文件撤销）与冲突弹窗里的二次选择
+   * （强制撤销 / 保留文件撤销）共用这一条流水线。四条流程真正的差别只有三处，其余
+   * （清弹窗、清 errorMsg、workspace 提示、成功后的本地状态、409 两类分支）逐字相同：
+   *   1. timestamp 与要关的弹窗来自 revokeConfirm 还是 revokeConflict；
+   *   2. options 里带 forced / keepFiles / 都不带；
+   *   3. 只有「首弹确认」收到 409 JournalConflict 时才转成冲突弹窗 —— 冲突弹窗里的两条
+   *      再收到冲突只能当普通错误报出来，否则会在弹窗里原地打转。
+   */
+  async function runRevoke({ from, timestamp, forced = false, keepFiles = false }) {
+    if (!sessionId || !timestamp) return
+    if (from === 'conflict') revokeConflict = null
+    else revokeConfirm = null
     errorMsg = ''
+    const options = { workspace: revokeWorkspaceHint() }
+    if (forced) options.forced = true
+    if (keepFiles) options.keepFiles = true
     try {
-      await sessionsApi.revoke(sessionId, timestamp, { workspace: revokeWorkspaceHint() })
+      await sessionsApi.revoke(sessionId, timestamp, options)
       applyRevokeSuccess(timestamp)
     } catch (err) {
-      if (err?.status === 409 && err?.code === 'JournalConflict') {
+      if (from === 'confirm' && err?.status === 409 && err?.code === 'JournalConflict') {
         revokeConflict = {
           timestamp,
           files: err.data?.files ?? [],
@@ -2353,68 +2217,28 @@
     }
   }
 
-  async function keepFilesRevoke() {
-    if (!sessionId || !revokeConfirm) return
-    const timestamp = revokeConfirm.timestamp
-    revokeConfirm = null
-    errorMsg = ''
-    try {
-      await sessionsApi.revoke(sessionId, timestamp, {
-        keepFiles: true,
-        workspace: revokeWorkspaceHint(),
-      })
-      applyRevokeSuccess(timestamp)
-    } catch (err) {
-      if (isWorkspaceMismatch(err)) {
-        errorMsg = formatRevokeWorkspaceMismatch(err.data)
-        return
-      }
-      errorMsg = err?.message || t('revokeFailed')
-    }
+  function confirmRevoke() {
+    if (!revokeConfirm) return
+    return runRevoke({ from: 'confirm', timestamp: revokeConfirm.timestamp })
+  }
+
+  function keepFilesRevoke() {
+    if (!revokeConfirm) return
+    return runRevoke({ from: 'confirm', timestamp: revokeConfirm.timestamp, keepFiles: true })
   }
 
   function cancelRevoke() {
     revokeConfirm = null
   }
 
-  async function confirmForceRevoke() {
-    if (!sessionId || !revokeConflict) return
-    const timestamp = revokeConflict.timestamp
-    revokeConflict = null
-    errorMsg = ''
-    try {
-      await sessionsApi.revoke(sessionId, timestamp, {
-        forced: true,
-        workspace: revokeWorkspaceHint(),
-      })
-      applyRevokeSuccess(timestamp)
-    } catch (err) {
-      if (isWorkspaceMismatch(err)) {
-        errorMsg = formatRevokeWorkspaceMismatch(err.data)
-        return
-      }
-      errorMsg = err?.message || t('revokeFailed')
-    }
+  function confirmForceRevoke() {
+    if (!revokeConflict) return
+    return runRevoke({ from: 'conflict', timestamp: revokeConflict.timestamp, forced: true })
   }
 
-  async function keepFilesAndRevoke() {
-    if (!sessionId || !revokeConflict) return
-    const timestamp = revokeConflict.timestamp
-    revokeConflict = null
-    errorMsg = ''
-    try {
-      await sessionsApi.revoke(sessionId, timestamp, {
-        keepFiles: true,
-        workspace: revokeWorkspaceHint(),
-      })
-      applyRevokeSuccess(timestamp)
-    } catch (err) {
-      if (isWorkspaceMismatch(err)) {
-        errorMsg = formatRevokeWorkspaceMismatch(err.data)
-        return
-      }
-      errorMsg = err?.message || t('revokeFailed')
-    }
+  function keepFilesAndRevoke() {
+    if (!revokeConflict) return
+    return runRevoke({ from: 'conflict', timestamp: revokeConflict.timestamp, keepFiles: true })
   }
 
   function cancelForceRevoke() {
@@ -3024,7 +2848,16 @@
       </div>
     {/if}
     {#if isWorkspaceCustom}
-      <div class="workspace-indicator" title={workspacePath} onclick={toggleWorkspacePanel}>
+      <!-- 这是一枚「打开工作区面板」的按钮，只是长得像路径条：补 role/tabindex/aria-expanded
+           与 Enter/Space，键盘用户能用它，读屏也能报出展开状态。 -->
+      <div class="workspace-indicator" role="button" tabindex="0"
+           aria-expanded={workspacePanelOpen} title={workspacePath}
+           onclick={toggleWorkspacePanel}
+           onkeydown={(e) => {
+             if (e.key !== 'Enter' && e.key !== ' ') return
+             e.preventDefault()
+             toggleWorkspacePanel()
+           }}>
         <span class="workspace-icon">📁</span>
         <span class="workspace-path" bind:this={pathEl}></span>
       </div>
@@ -3086,7 +2919,9 @@
       {/if}
       <div class="sp-right-section">
         {#if !addAgentMode}
-          <a class="sp-add-agent" onclick={openAddAgent}>{t('addAsAgent')}</a>
+          <!-- 原先是个没有 href 的 <a>：读屏把它报成链接、键盘也进不去。改成真正的
+               <button>（三告警一起消掉），下方 .sp-add-agent 补了去外壳的重置，外观不变。 -->
+          <button type="button" class="sp-add-agent" onclick={openAddAgent}>{t('addAsAgent')}</button>
         {/if}
         {#if addAgentMode}
           <input
@@ -3160,8 +2995,10 @@
     <!-- Terminals: render all instances, show only current session's if visible -->
     {#each Array.from(terminals.entries()) as [termId, termData] (termId)}
       <div class="terminal-view" class:visible={terminalVisible && isCurrentTerminal(termId)}>
+        <!-- 组件实例引用写到 terminalRefs[termId]（可追踪的属性宿主），不写回 Map 条目：
+             绑到 Map 条目的属性上 Svelte 会报 binding_property_non_reactive -->
         <Terminal
-          bind:this={termData.ref}
+          bind:this={terminalRefs[termId]}
           sessionId={termId}
           workspace={terminalWorkspace(termId)}
           remoteEnvId={terminalRemoteEnvId(termId)}
@@ -3495,7 +3332,9 @@
   .sp-clear { background: none; border: none; color: var(--text-secondary); cursor: pointer; font-size: 0.9rem; padding: 2px 6px; border-radius: 4px; }
   .sp-clear:hover { background: var(--border); }
   .sp-right-section { display: flex; align-items: center; gap: 8px; }
-  .sp-add-agent { color: var(--primary); cursor: pointer; text-decoration: underline; font-size: 0.8rem; white-space: nowrap; }
+  .sp-add-agent { color: var(--primary); cursor: pointer; text-decoration: underline; font-size: 0.8rem; white-space: nowrap;
+    /* 这个类原先只落在 <a> 上，改成 <button> 后要把按钮的 UA 外壳去掉，保持原样 */
+    background: none; border: 0; padding: 0; margin: 0; font-family: inherit; line-height: inherit; }
   .sp-add-agent:hover { color: var(--primary-hover); }
   .sp-nickname-input {
     background: var(--bg);
