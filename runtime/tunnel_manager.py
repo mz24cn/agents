@@ -232,7 +232,7 @@ class _TunnelConn:
         try:
             if self.closed:
                 return False
-            wsutil.ws_send_frame(self.sock, b"", wsutil.OP_PING)
+            wsutil.ws_send_ping(self.sock)
             return True
         except OSError:
             return False
@@ -316,6 +316,71 @@ class _TunnelConn:
     # HTTP round-trips
     # ------------------------------------------------------------------
 
+    def _reserve_slot(self, want_stream: bool):
+        """Reserve one in-flight slot for an HTTP round-trip.
+
+        Shared prologue of :meth:`call`, :meth:`call_stream` and
+        :meth:`call_stream_reader`.  The closed check and the INFLIGHT_MAX cap
+        are both evaluated *inside* the lock, so concurrent callers can never
+        push the table past the cap.  ``want_stream`` attaches the response
+        chunk queue before the request leaves: chunks can arrive the instant
+        the child sees the request, so the queue has to exist first.
+        Returns ``(rid, pending, stream_q)``; stream_q is None when not wanted.
+        """
+        rid = uuid.uuid4().hex
+        pending = _Pending()
+        stream_q: Optional["queue.Queue"] = None
+        if want_stream:
+            stream_q = queue.Queue()
+            pending._stream = stream_q
+        with self._in_flight_lock:
+            if self.closed:
+                raise TunnelOfflineError("tunnel connection closed")
+            if len(self._in_flight) >= INFLIGHT_MAX:
+                raise TunnelError("too many in-flight tunnel calls")
+            self._in_flight[rid] = pending
+        return rid, pending, stream_q
+
+    def _release_slot(self, rid: str) -> None:
+        """Drop an in-flight slot: the send never made it out, or the
+        round-trip is over and nobody waits on this rid any more."""
+        with self._in_flight_lock:
+            self._in_flight.pop(rid, None)
+
+    def _await_result(self, pending: _Pending, rid: str, timeout: float):
+        """Wait out the round-trip, always releasing the slot.
+
+        Shared epilogue of the three call entry points.  The slot goes even
+        when the wait times out -- a stale rid would otherwise sit in the
+        table forever and eat one of the INFLIGHT_MAX slots.  A timeout
+        raises :class:`TunnelTimeoutError`; a failure the child reported is
+        re-raised as-is, keeping its own type and message.
+        """
+        finished = pending.event.wait(timeout)
+        self._release_slot(rid)
+        if not finished or pending.error is not None:
+            raise pending.error or TunnelTimeoutError(
+                f"tunnel call timed out after {timeout:.0f}s"
+            )
+        return pending.result
+
+    def _send_whole_body(self, method: str, path: str, headers: dict,
+                         body: Optional[bytes], rid: str) -> None:
+        """Send a request whose body is handed over complete (not chunked).
+
+        If the send fails, the slot just taken has to be released: the child
+        never saw the request, so nobody else will clear the rid.  A dead
+        tunnel (OSError) is reported as TunnelOfflineError, while a
+        request-level TunnelError is re-raised unchanged.
+        """
+        try:
+            self.send_request(method, path, headers, body, rid)
+        except (OSError, TunnelError) as exc:
+            self._release_slot(rid)
+            if isinstance(exc, TunnelError):
+                raise
+            raise TunnelOfflineError(f"tunnel send failed: {exc}") from exc
+
     def call(
         self,
         method: str,
@@ -324,31 +389,9 @@ class _TunnelConn:
         body: Optional[bytes],
         timeout: float = DEFAULT_CALL_TIMEOUT,
     ) -> Tuple[int, dict, bytes]:
-        rid = uuid.uuid4().hex
-        pending = _Pending()
-        with self._in_flight_lock:
-            if self.closed:
-                raise TunnelOfflineError("tunnel connection closed")
-            if len(self._in_flight) >= INFLIGHT_MAX:
-                raise TunnelError("too many in-flight tunnel calls")
-            self._in_flight[rid] = pending
-        try:
-            self.send_request(method, path, headers, body, rid)
-        except (OSError, TunnelError) as exc:
-            with self._in_flight_lock:
-                self._in_flight.pop(rid, None)
-            if isinstance(exc, TunnelError):
-                raise
-            raise TunnelOfflineError(f"tunnel send failed: {exc}") from exc
-
-        finished = pending.event.wait(timeout)
-        with self._in_flight_lock:
-            self._in_flight.pop(rid, None)
-        if not finished or pending.error is not None:
-            raise pending.error or TunnelTimeoutError(
-                f"tunnel call timed out after {timeout:.0f}s"
-            )
-        return pending.result  # type: ignore[return-value]
+        rid, pending, _ = self._reserve_slot(want_stream=False)
+        self._send_whole_body(method, path, headers, body, rid)
+        return self._await_result(pending, rid, timeout)  # type: ignore[return-value]
 
     def call_stream(
         self,
@@ -362,33 +405,9 @@ class _TunnelConn:
         (yields bytes; stops at EOF) instead of one assembled bytes —
         used by the browser bridge so large downloads do not double
         memory on the parent."""
-        rid = uuid.uuid4().hex
-        pending = _Pending()
-        stream_q: "queue.Queue" = queue.Queue()
-        pending._stream = stream_q
-        with self._in_flight_lock:
-            if self.closed:
-                raise TunnelOfflineError("tunnel connection closed")
-            if len(self._in_flight) >= INFLIGHT_MAX:
-                raise TunnelError("too many in-flight tunnel calls")
-            self._in_flight[rid] = pending
-        try:
-            self.send_request(method, path, headers, body, rid)
-        except (OSError, TunnelError) as exc:
-            with self._in_flight_lock:
-                self._in_flight.pop(rid, None)
-            if isinstance(exc, TunnelError):
-                raise
-            raise TunnelOfflineError(f"tunnel send failed: {exc}") from exc
-
-        finished = pending.event.wait(timeout)
-        with self._in_flight_lock:
-            self._in_flight.pop(rid, None)
-        if not finished or pending.error is not None:
-            raise pending.error or TunnelTimeoutError(
-                f"tunnel call timed out after {timeout:.0f}s"
-            )
-        status, hdrs = pending.result  # type: ignore[misc]
+        rid, pending, stream_q = self._reserve_slot(want_stream=True)
+        self._send_whole_body(method, path, headers, body, rid)
+        status, hdrs = self._await_result(pending, rid, timeout)  # type: ignore[misc]
         return status, hdrs, stream_q
 
     def call_stream_reader(
@@ -415,16 +434,7 @@ class _TunnelConn:
         the child's half-received body, the in-flight slot is dropped, and the
         exception propagates so the caller can report it.
         """
-        rid = uuid.uuid4().hex
-        pending = _Pending()
-        stream_q: "queue.Queue" = queue.Queue()
-        pending._stream = stream_q
-        with self._in_flight_lock:
-            if self.closed:
-                raise TunnelOfflineError("tunnel connection closed")
-            if len(self._in_flight) >= INFLIGHT_MAX:
-                raise TunnelError("too many in-flight tunnel calls")
-            self._in_flight[rid] = pending
+        rid, pending, stream_q = self._reserve_slot(want_stream=True)
         try:
             self._send_req_header(method, path, headers, rid)
             try:
@@ -439,18 +449,10 @@ class _TunnelConn:
                 raise
             self._send_req_eof(rid)
         except BaseException:
-            with self._in_flight_lock:
-                self._in_flight.pop(rid, None)
+            self._release_slot(rid)
             raise
 
-        finished = pending.event.wait(timeout)
-        with self._in_flight_lock:
-            self._in_flight.pop(rid, None)
-        if not finished or pending.error is not None:
-            raise pending.error or TunnelTimeoutError(
-                f"tunnel call timed out after {timeout:.0f}s"
-            )
-        status, hdrs = pending.result  # type: ignore[misc]
+        status, hdrs = self._await_result(pending, rid, timeout)  # type: ignore[misc]
         return status, hdrs, stream_q
 
     def _abort_req_body(self, rid: str) -> None:

@@ -100,8 +100,7 @@ def _real_server(tmp_path, name="data", workspace=None):
          patch("runtime.server._DATA_DIR", str(data_dir)), \
          patch("runtime.server._ENV_PATH", str(data_dir / "env.json")), \
          patch("runtime.server._REMOTE_ENVS_PATH", str(data_dir / "remote_envs.json")), \
-         patch("runtime.server._AUTH_PATH", str(data_dir / "auth_token.json")), \
-         patch("runtime.server._AGENTS_DIR", str(data_dir / "agents")):
+         patch("runtime.server._AUTH_PATH", str(data_dir / "auth_token.json")):
         srv = RuntimeHTTPServer()
         srv.start_background(host="127.0.0.1", port=0)
     try:
@@ -1509,6 +1508,41 @@ def test_try_ping_does_not_block_on_inflight_send(tmp_path):
     assert conn.try_ping(timeout=0.1) is False
     release.set()
     t.join(10)
+
+
+def test_try_ping_sends_a_real_ping_frame_without_refreshing_activity():
+    """The sweeper's liveness ping must reach the wire as an unmasked OP_PING
+    with an empty payload (the frame the child answers with a pong), must not
+    refresh ``last_frame_at`` (a peer that only receives our pings is still
+    silent), and must report failures as ``False`` instead of raising into the
+    sweeper thread.
+    """
+    from runtime.tunnel_manager import _TunnelConn
+
+    class _BrokenSendSock:
+        def sendall(self, data: bytes) -> None:
+            raise OSError("broken pipe")
+
+    a, peer = socket.socketpair()
+    try:
+        conn = _TunnelConn(a, "testtid")
+        conn.last_frame_at = 0.0
+        assert conn.try_ping(timeout=2.0) is True
+        assert wsutil.ws_recv_frame(peer, expect_masked=False, reply_close=False) == (
+            wsutil.OP_PING,
+            b"",
+        )
+        assert conn.last_frame_at == 0.0
+
+        # Teardown (detach sets ``closed``): no frame, no exception.
+        conn.abort_all()
+        assert conn.try_ping(timeout=2.0) is False
+
+        # A socket error is a failed ping, not a crash of the sweeper.
+        assert _TunnelConn(_BrokenSendSock(), "testtid").try_ping(timeout=2.0) is False
+    finally:
+        a.close()
+        peer.close()
 
 
 class _FakeTunnelWS:
