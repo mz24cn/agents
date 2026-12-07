@@ -478,6 +478,64 @@ class HandlerApiMixin:
         runtime._tool_registry.save(self.server.tools_path)
         self._send_json_response(201, {"status": "registered", "tool_id": config.tool_id})
 
+    # ------------------------------------------------------------------
+    # 工具注册 / 工具更新的两段共用逻辑
+    # ------------------------------------------------------------------
+
+    def _connect_mcp_if_requested(self, runtime, config: ToolConfig, body: dict) -> None:
+        """（重新）登记 MCP server 连接，仅当这是个带连接参数的 mcp 工具。
+
+        POST /v1/tools 与 PUT /v1/tools/{tool_id} 两处的这段代码字节相同，故提取。
+        两处共有的、必须保留的行为：
+          * server_name 取自 **config**，而 command/args/env / url/headers 取自
+            **body** —— 键名是 mcp_command/mcp_args/mcp_env/mcp_url/mcp_headers；
+          * 判据是 ``"mcp_command" in body``（键存在即走 stdio，值为 None 也算），
+            否则才看 mcp_url；两个都没有就什么都不做；
+          * ``_mcp_manager is None`` 时静默跳过，注册/更新照样成功（不报错）；
+          * connect_* 的异常**不捕获**：连接失败直接向上抛，客户端看到 500。
+        两处都没有传 timeout（走 MCPClientManager 的默认值）。
+        """
+        if not (config.tool_type == "mcp" and config.mcp_server_name):
+            return
+        mcp_manager = runtime._mcp_manager
+        if mcp_manager is None:
+            return
+        if "mcp_command" in body:
+            mcp_manager.connect_stdio(
+                server_name=config.mcp_server_name,
+                command=body["mcp_command"],
+                args=body.get("mcp_args"),
+                env=body.get("mcp_env"),
+            )
+        elif "mcp_url" in body:
+            mcp_manager.connect_url(
+                server_name=config.mcp_server_name,
+                url=body["mcp_url"],
+                headers=body.get("mcp_headers"),
+            )
+
+    def _load_function_callable(self, config: ToolConfig, log_verb: str, log_tool_id: str):
+        """加载 function 工具的可调用对象，返回 ``(ok, callable_fn)``。
+
+        两处调用点唯一的不同只有日志：动词（加载 / 更新）与被记录的 tool_id
+        （register 用 ``config.tool_id``，update 用 **URL 上那个旧的** tool_id）。
+        这个差异保留，不趁机统一。失败时**已经发出 400**（两处的响应文案本来相同：
+        ``加载函数失败: {exc}``），调用方直接 ``return`` 即可。捕获的异常集合是
+        (FileNotFoundError, AttributeError, TypeError, RuntimeError) —— 其余异常
+        （ImportError、SyntaxError 等）仍然冒出去变成 500，与改动前一致。
+        """
+        if not (config.tool_type == "function" and config.function_file_path
+                and config.function_name):
+            return True, None
+        try:
+            return True, _load_function_from_file(
+                os.path.expanduser(config.function_file_path), config.function_name
+            )
+        except (FileNotFoundError, AttributeError, TypeError, RuntimeError) as exc:
+            logger.error("%s函数工具失败 [tool_id=%s]: %s", log_verb, log_tool_id, exc, exc_info=True)
+            self._send_json_error(400, f"加载函数失败: {exc}")
+            return False, None
+
     def _handle_register_tool(self) -> None:
         """POST /v1/tools — register a new tool configuration.
 
@@ -530,34 +588,12 @@ class HandlerApiMixin:
         runtime = self._get_runtime()
 
         # For MCP tools, register the server connection lazily if params provided
-        if config.tool_type == "mcp" and config.mcp_server_name:
-            mcp_manager = runtime._mcp_manager
-            if mcp_manager is not None:
-                if "mcp_command" in body:
-                    mcp_manager.connect_stdio(
-                        server_name=config.mcp_server_name,
-                        command=body["mcp_command"],
-                        args=body.get("mcp_args"),
-                        env=body.get("mcp_env"),
-                    )
-                elif "mcp_url" in body:
-                    mcp_manager.connect_url(
-                        server_name=config.mcp_server_name,
-                        url=body["mcp_url"],
-                        headers=body.get("mcp_headers"),
-                    )
+        self._connect_mcp_if_requested(runtime, config, body)
 
         # For function tools, load callable from file if path and name provided
-        callable_fn = None
-        if config.tool_type == "function" and config.function_file_path and config.function_name:
-            try:
-                callable_fn = _load_function_from_file(
-                    os.path.expanduser(config.function_file_path), config.function_name
-                )
-            except (FileNotFoundError, AttributeError, TypeError, RuntimeError) as exc:
-                logger.error("加载函数工具失败 [tool_id=%s]: %s", config.tool_id, exc, exc_info=True)
-                self._send_json_error(400, f"加载函数失败: {exc}")
-                return
+        loaded, callable_fn = self._load_function_callable(config, "加载", config.tool_id)
+        if not loaded:
+            return
 
         runtime._tool_registry.register(config, callable_fn=callable_fn)
         runtime._tool_registry.save(self.server.tools_path)
@@ -678,34 +714,12 @@ class HandlerApiMixin:
             return
 
         # Re-register MCP server connection if params provided
-        if config.tool_type == "mcp" and config.mcp_server_name:
-            mcp_manager = runtime._mcp_manager
-            if mcp_manager is not None:
-                if "mcp_command" in body:
-                    mcp_manager.connect_stdio(
-                        server_name=config.mcp_server_name,
-                        command=body["mcp_command"],
-                        args=body.get("mcp_args"),
-                        env=body.get("mcp_env"),
-                    )
-                elif "mcp_url" in body:
-                    mcp_manager.connect_url(
-                        server_name=config.mcp_server_name,
-                        url=body["mcp_url"],
-                        headers=body.get("mcp_headers"),
-                    )
+        self._connect_mcp_if_requested(runtime, config, body)
 
         # For function tools, load callable from file if path and name provided
-        callable_fn = None
-        if config.tool_type == "function" and config.function_file_path and config.function_name:
-            try:
-                callable_fn = _load_function_from_file(
-                    os.path.expanduser(config.function_file_path), config.function_name
-                )
-            except (FileNotFoundError, AttributeError, TypeError, RuntimeError) as exc:
-                logger.error("更新函数工具失败 [tool_id=%s]: %s", tool_id, exc, exc_info=True)
-                self._send_json_error(400, f"加载函数失败: {exc}")
-                return
+        loaded, callable_fn = self._load_function_callable(config, "更新", tool_id)
+        if not loaded:
+            return
 
         # For skill tools, reload skill in skill_manager if skill_dir is provided
         if config.tool_type == "skill" and config.skill_dir:
@@ -3251,7 +3265,11 @@ class HandlerApiMixin:
         if manager is None:
             return
         try:
-            env = manager.get(env_id)
+            # The result is not needed: this call *is* the existence check
+            # (``get`` raises KeyError for an unknown env), and it is what
+            # makes deleting a session of a removed environment a no-op
+            # instead of a 500.
+            manager.get(env_id)
         except KeyError:
             return
         proxy = manager.get_proxy(
@@ -3696,7 +3714,11 @@ class HandlerApiMixin:
         if manager is None:
             return True
         try:
-            env = manager.get(env_id)
+            # The record itself is not used; the call answers "is this
+            # environment still registered?" -- ``get`` raises KeyError, which
+            # is turned into the 404 below, and only then is the child asked to
+            # revoke.  A revoked environment must not be proxied blind.
+            manager.get(env_id)
         except KeyError:
             self._send_json_error(404, f"Remote environment not found: {env_id}")
             return False

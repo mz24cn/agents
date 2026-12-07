@@ -4,6 +4,7 @@ Tests all HTTP API routes using a real server started in a background thread.
 Uses only Python standard library for HTTP client calls (urllib).
 """
 
+import http.client
 import json
 import os
 import threading
@@ -291,6 +292,165 @@ class TestRegisterTool:
         status, body = _post(server, "/v1/tools", data)
         assert status == 400
         assert "error" in body
+
+    # register 与 update 的「加载 function 可执行体」现在是 handler 里的同一个
+    # helper（_load_function_callable），两处唯一差异只剩日志文案与被记录的 id。
+    # 下面锁的是**可观察行为**：加载成功才注册；加载失败则整条注册/更新不落地。
+
+    def test_function_tool_callable_is_loaded_from_the_file(self, server, runtime, tmp_path):
+        tool_file = tmp_path / "fn_tool.py"
+        tool_file.write_text("def triple(value=None):\n    return (value or 0) * 3\n",
+                             encoding="utf-8")
+        status, body = _post(server, "/v1/tools", {
+            "tool_id": "tripler",
+            "tool_type": "function",
+            "name": "triple",
+            "description": "triples a number",
+            "parameters": {"type": "object", "properties": {}},
+            "function_file_path": str(tool_file),
+            "function_name": "triple",
+        })
+        assert status == 201
+        fn = runtime._tool_registry.get_callable("tripler")
+        assert fn is not None
+        assert fn(value=3) == 9
+
+    def test_function_tool_with_a_missing_symbol_is_not_registered(self, server, runtime, tmp_path):
+        tool_file = tmp_path / "fn_tool.py"
+        tool_file.write_text("def other():\n    return None\n", encoding="utf-8")
+        status, body = _post(server, "/v1/tools", {
+            "tool_id": "broken",
+            "tool_type": "function",
+            "name": "missing",
+            "description": "d",
+            "parameters": {"type": "object", "properties": {}},
+            "function_file_path": str(tool_file),
+            "function_name": "missing",
+        })
+        assert status == 400
+        assert "加载函数失败" in body["error"]
+        assert runtime._tool_registry.get("broken") is None
+
+    def test_update_with_a_broken_function_file_leaves_the_old_tool_intact(
+        self, server, runtime, tmp_path
+    ):
+        """更新失败时，旧配置**和它的 callable**都得还在原处。"""
+        good = tmp_path / "good.py"
+        good.write_text("def triple(value=None):\n    return (value or 0) * 3\n", encoding="utf-8")
+        status, _ = _post(server, "/v1/tools", {
+            "tool_id": "tripler",
+            "tool_type": "function",
+            "name": "triple",
+            "description": "triples",
+            "parameters": {"type": "object", "properties": {}},
+            "function_file_path": str(good),
+            "function_name": "triple",
+        })
+        assert status == 201
+
+        status, body = _put(server, "/v1/tools/tripler", {
+            "tool_type": "function",
+            "name": "triple",
+            "description": "triples",
+            "parameters": {"type": "object", "properties": {}},
+            "function_file_path": str(tmp_path / "gone.py"),
+            "function_name": "triple",
+        })
+        assert status == 400
+        assert "加载函数失败" in body["error"]
+        assert runtime._tool_registry.get("tripler") is not None
+        fn = runtime._tool_registry.get_callable("tripler")
+        assert fn is not None and fn(value=4) == 12
+
+
+class TestToolMcpConnectionParams:
+    """POST/PUT /v1/tools 里「（重新）登记 MCP server 连接」那一段。
+
+    register 与 update 共用同一个 helper，要钉住的是：参数来源（server_name 来自
+    config，command/args/env 与 url/headers 来自 body，且**不传 timeout**）、两个
+    键都没有就不连接但注册仍成功、mcp_manager 缺失时静默跳过、连接异常**不被吞**
+    （连接直接被拆掉）且此时不落注册表。
+    """
+
+    @staticmethod
+    def _fake_manager():
+        calls = []
+
+        class _Fake:
+            def connect_stdio(self, **kw):
+                calls.append(("stdio", kw))
+
+            def connect_url(self, **kw):
+                calls.append(("url", kw))
+
+        return _Fake(), calls
+
+    @staticmethod
+    def _mcp_body(**extra):
+        data = {
+            "tool_id": "mcp-a",
+            "tool_type": "mcp",
+            "name": "a",
+            "description": "mcp tool",
+            "parameters": {"type": "object", "properties": {}},
+            "mcp_server_name": "srv-a",
+        }
+        data.update(extra)
+        return data
+
+    def test_stdio_params_come_from_the_body_and_the_name_from_the_config(self, server, runtime):
+        fake, calls = self._fake_manager()
+        runtime._mcp_manager = fake  # type: ignore[attr-defined]
+        status, body = _post(server, "/v1/tools", self._mcp_body(
+            mcp_command="/bin/echo", mcp_args=["hi"], mcp_env={"K": "v"},
+        ))
+        assert status == 201
+        assert calls == [("stdio", {
+            "server_name": "srv-a",
+            "command": "/bin/echo",
+            "args": ["hi"],
+            "env": {"K": "v"},
+        })]
+
+    def test_url_variant_passes_headers(self, server, runtime):
+        fake, calls = self._fake_manager()
+        runtime._mcp_manager = fake  # type: ignore[attr-defined]
+        status, body = _post(server, "/v1/tools", self._mcp_body(
+            mcp_url="http://127.0.0.1:9/mcp", mcp_headers={"A": "b"},
+        ))
+        assert status == 201
+        assert calls == [("url", {
+            "server_name": "srv-a",
+            "url": "http://127.0.0.1:9/mcp",
+            "headers": {"A": "b"},
+        })]
+
+    def test_no_connection_params_still_registers_without_connecting(self, server, runtime):
+        fake, calls = self._fake_manager()
+        runtime._mcp_manager = fake  # type: ignore[attr-defined]
+        status, body = _post(server, "/v1/tools", self._mcp_body())
+        assert status == 201
+        assert calls == []
+
+    def test_missing_mcp_manager_does_not_fail_the_registration(self, server, runtime):
+        assert getattr(runtime, "_mcp_manager", None) is None
+        status, body = _post(server, "/v1/tools", self._mcp_body(mcp_command="/bin/true"))
+        assert status == 201
+        assert runtime._tool_registry.get("mcp-a") is not None
+
+    def test_connect_failure_is_not_swallowed_and_registers_nothing(self, server, runtime):
+        class _Boom:
+            def connect_stdio(self, **kw):
+                raise RuntimeError("cannot spawn")
+
+        runtime._mcp_manager = _Boom()  # type: ignore[attr-defined]
+        try:
+            status, _body = _post(server, "/v1/tools", self._mcp_body(mcp_command="/bin/false"))
+        except (http.client.HTTPException, OSError):
+            # 异常没有被转成 JSON 错误响应：连接直接被拆 —— 与改动前一致
+            status = 0
+        assert status != 201
+        assert runtime._tool_registry.get("mcp-a") is None
 
 
 # ------------------------------------------------------------------
