@@ -20,13 +20,22 @@ const runes = {
 }
 
 export default [
+  // 全局忽略必须是一个**只有 ignores** 的对象。flat config 里 `ignores` 有两种
+  // 语义：单独出现 = 完全不把这些文件交给任何配置；和 rules/languageOptions/
+  // linterOptions 混在同一个对象里 = 只让「这一条配置」跳过这些文件，它们照样被
+  // 后面的配置 lint。之前两者写在同一个对象上，于是 build 之后 `npm run lint`
+  // 会去 lint dist/assets/*.js 这些打包产物（180 个 error 全从那里来）。
   {
     ignores: [
+      // 构建产物：不是源码，lint 它们只会把真实噪音盖住
       'dist/**',
       'node_modules/**',
       // 构建版本戳文件（buildVersionPlugin 生成）
       'src/__generated__/**',
     ],
+  },
+
+  {
     // 失效的 disable 注释本身也算问题：防止「先关掉再说」的注释在重构后变成僵尸。
     linterOptions: {
       reportUnusedDisableDirectives: 'error',
