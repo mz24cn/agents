@@ -48,7 +48,7 @@ class HandlerWorkspaceMixin:
         except ValueError as e:
             self._send_json_error(400, str(e))
         except Exception as e:
-            logger.error(f"Workspace list error: {e}")
+            logger.error("Workspace list error: %s", e)
             self._send_json_error(500, "Internal server error")
 
     def _handle_workspace_children(self) -> None:
@@ -64,7 +64,7 @@ class HandlerWorkspaceMixin:
         except ValueError as e:
             self._send_json_error(400, str(e))
         except Exception as e:
-            logger.error(f"Workspace children error: {e}")
+            logger.error("Workspace children error: %s", e)
             self._send_json_error(500, "Internal server error")
 
     def _handle_workspace_search(self) -> None:
@@ -96,7 +96,80 @@ class HandlerWorkspaceMixin:
         except ValueError as e:
             self._send_json_error(400, str(e))
         except Exception as e:
-            logger.error(f"Workspace search error: {e}")
+            logger.error("Workspace search error: %s", e)
+            self._send_json_error(500, "Internal server error")
+
+    def _serve_workspace_file(self, disposition_kind, log_label: str) -> None:
+        """``/v1/workspace/content`` 与 ``/v1/workspace/download`` 的共同实现。
+
+        这两个 endpoint 原本逐字相同，只有两处不同，两处都**原样保留**：
+
+          * ``Content-Disposition``：download 发 ``attachment`` + 文件名（取
+            ``file_info['name']``，缺省 ``'download'``，经 :meth:`_content_disposition`
+            做 RFC 5987 编码）；content **完全不发这个头**。所以
+            ``disposition_kind is None`` 时连 ``file_info['name']`` 都不读，两个
+            发送函数也不带 ``disposition=`` 实参 —— ``_serve_file_range`` /
+            ``_send_full_file`` 的 ``disposition`` 默认就是 ``None``（不发头），
+            与改动前的“不传该参数”完全一致。
+          * 日志文案：``Workspace content error: %s`` / ``Workspace download
+            error: %s``，由 ``log_label`` 拼出，字面与改动前相同。
+
+        共享的读取链路也保持各自的权限语义：``restrict`` 取自 query
+        （``restrict=0`` 才放开，默认受限于 workspace），权限判定发生在
+        ``get_file_info`` 里（realpath 必须落在 workspace 内，越界抛
+        ``ValueError`` → 400 原文）；后面的 range / 整文件发送只认已解析好的绝对
+        路径，不做第二次判定，也不额外打开文件。
+
+        失败路径不变：缺 ``path`` → 400；``get_file_info`` 抛 ``ValueError`` →
+        400 原文；路径存在但不是文件 → ``File does not exist: {path}``；
+        ``os.stat`` 失败 → 500 ``Failed to stat file``；其它异常 → 日志 +
+        500 ``Internal server error``。
+
+        ``_handle_workspace_thumbnail`` 仍旧转调 ``_handle_workspace_content``
+        （§5.1 的 TODO 未做缩略图，不在这轮范围）。
+        """
+        try:
+            parsed = urllib.parse.urlparse(self.path)
+            params = urllib.parse.parse_qs(parsed.query)
+
+            path = params.get('path', [''])[0]
+            restrict = params.get('restrict', ['1'])[0] != '0'
+
+            if not path:
+                self._send_json_error(400, "Missing 'path' parameter")
+                return
+
+            workspace_mgr = self._get_workspace_manager()
+            file_info = workspace_mgr.get_file_info(path, restrict_workspace=restrict)
+            content_type = file_info.get('mime_type') or 'application/octet-stream'
+            file_path = file_info.get('path')
+            if not file_path or not os.path.isfile(file_path):
+                self._send_json_error(400, f"File does not exist: {path}")
+                return
+            try:
+                stat_info = os.stat(file_path)
+            except OSError:
+                self._send_json_error(500, "Failed to stat file")
+                return
+
+            # 只有 download 需要 Content-Disposition；content 传 None 就是“不发这个头”。
+            send_kwargs = {}
+            if disposition_kind is not None:
+                send_kwargs["disposition"] = self._content_disposition(
+                    disposition_kind, file_info.get('name', 'download')
+                )
+
+            if self._serve_file_range(
+                file_path, stat_info, content_type, **send_kwargs
+            ):
+                return
+            self._send_full_file(
+                file_path, stat_info, content_type, **send_kwargs
+            )
+        except ValueError as e:
+            self._send_json_error(400, str(e))
+        except Exception as e:
+            logger.error("Workspace %s error: %s", log_label, e)
             self._send_json_error(500, "Internal server error")
 
     def _handle_workspace_content(self) -> None:
@@ -104,85 +177,21 @@ class HandlerWorkspaceMixin:
 
         Supports RFC 7233 byte ranges (206 Partial Content) so pdf.js can
         fetch large PDFs in chunks and <video>/<audio> can seek, plus
-        zero-copy sendfile streaming for large files.
+        zero-copy sendfile streaming for large files.  No
+        ``Content-Disposition`` is sent, so a browser renders the bytes
+        inline instead of saving them.
         """
-        try:
-            parsed = urllib.parse.urlparse(self.path)
-            params = urllib.parse.parse_qs(parsed.query)
-
-            path = params.get('path', [''])[0]
-            restrict = params.get('restrict', ['1'])[0] != '0'
-
-            if not path:
-                self._send_json_error(400, "Missing 'path' parameter")
-                return
-
-            workspace_mgr = self._get_workspace_manager()
-            file_info = workspace_mgr.get_file_info(path, restrict_workspace=restrict)
-            content_type = file_info.get('mime_type') or 'application/octet-stream'
-            file_path = file_info.get('path')
-            if not file_path or not os.path.isfile(file_path):
-                self._send_json_error(400, f"File does not exist: {path}")
-                return
-            try:
-                stat_info = os.stat(file_path)
-            except OSError:
-                self._send_json_error(500, "Failed to stat file")
-                return
-
-            if self._serve_file_range(file_path, stat_info, content_type):
-                return
-            self._send_full_file(file_path, stat_info, content_type)
-        except ValueError as e:
-            self._send_json_error(400, str(e))
-        except Exception as e:
-            logger.error(f"Workspace content error: {e}")
-            self._send_json_error(500, "Internal server error")
+        self._serve_workspace_file(None, "content")
 
     def _handle_workspace_download(self) -> None:
         """GET /v1/workspace/download — download file.
 
         Supports RFC 7233 byte ranges (206 Partial Content) for resumable
-        downloads and zero-copy sendfile streaming for large files.
+        downloads and zero-copy sendfile streaming for large files.  Differs
+        from ``/v1/workspace/content`` only in the ``Content-Disposition:
+        attachment`` header (RFC 5987 encoded file name).
         """
-        try:
-            parsed = urllib.parse.urlparse(self.path)
-            params = urllib.parse.parse_qs(parsed.query)
-
-            path = params.get('path', [''])[0]
-            restrict = params.get('restrict', ['1'])[0] != '0'
-
-            if not path:
-                self._send_json_error(400, "Missing 'path' parameter")
-                return
-
-            workspace_mgr = self._get_workspace_manager()
-            file_info = workspace_mgr.get_file_info(path, restrict_workspace=restrict)
-            content_type = file_info.get('mime_type') or 'application/octet-stream'
-            file_name = file_info.get('name', 'download')
-            file_path = file_info.get('path')
-            if not file_path or not os.path.isfile(file_path):
-                self._send_json_error(400, f"File does not exist: {path}")
-                return
-            try:
-                stat_info = os.stat(file_path)
-            except OSError:
-                self._send_json_error(500, "Failed to stat file")
-                return
-
-            disposition = self._content_disposition('attachment', file_name)
-            if self._serve_file_range(
-                file_path, stat_info, content_type, disposition=disposition
-            ):
-                return
-            self._send_full_file(
-                file_path, stat_info, content_type, disposition=disposition
-            )
-        except ValueError as e:
-            self._send_json_error(400, str(e))
-        except Exception as e:
-            logger.error(f"Workspace download error: {e}")
-            self._send_json_error(500, "Internal server error")
+        self._serve_workspace_file("attachment", "download")
 
     def _handle_workspace_thumbnail(self) -> None:
         """GET /v1/workspace/thumbnail — get image thumbnail."""
@@ -203,7 +212,7 @@ class HandlerWorkspaceMixin:
             path = get_paste_directory(workspace_mgr.workspace_path)
             self._send_json_response(200, {"path": path})
         except Exception as e:
-            logger.error(f"Workspace paste dir error: {e}")
+            logger.error("Workspace paste dir error: %s", e)
             self._send_json_error(500, "Internal server error")
 
     def _handle_workspace_rename(self) -> None:
@@ -230,7 +239,7 @@ class HandlerWorkspaceMixin:
         except ValueError as e:
             self._send_json_error(400, str(e))
         except Exception as e:
-            logger.error(f"Workspace rename error: {e}")
+            logger.error("Workspace rename error: %s", e)
             self._send_json_error(500, "Internal server error")
 
     def _handle_workspace_mkdir(self) -> None:
@@ -257,7 +266,7 @@ class HandlerWorkspaceMixin:
         except ValueError as e:
             self._send_json_error(400, str(e))
         except Exception as e:
-            logger.error(f"Workspace mkdir error: {e}")
+            logger.error("Workspace mkdir error: %s", e)
             self._send_json_error(500, "Internal server error")
 
     def _handle_workspace_duplicate(self) -> None:
@@ -279,64 +288,77 @@ class HandlerWorkspaceMixin:
         except ValueError as e:
             self._send_json_error(400, str(e))
         except Exception as e:
-            logger.error(f"Workspace duplicate error: {e}")
+            logger.error("Workspace duplicate error: %s", e)
+            self._send_json_error(500, "Internal server error")
+
+    def _workspace_transfer(self, action: str, transfer) -> None:
+        """POST /v1/workspace/move 与 /v1/workspace/copy 的共用实现。
+
+        这两个 handler 原本字节相同，唯一差别是调 ``move_files`` 还是 ``copy_files``
+        （两者签名一致：``(paths, dest_dir, restrict_workspace=…, overwrite=…)``），
+        所以公共部分合成一个实现；两个薄 handler 各传自己的动作名（只用于日志文案）和
+        真正的调用 ``transfer(workspace_mgr, paths, dest_dir, restrict_workspace,
+        overwrite)`` —— 不用字符串查方法名，manager 方法名在每个 handler 里都看得见。
+        **没有**顺手统一的地方：
+          * 校验顺序：paths 先（``not paths or not isinstance(paths, list)`` 都是同一句
+            400 文案），再 dest_dir —— 两条都保留原顺序；
+          * ``overwrite`` 默认 False，且是**透传**给 manager（move 的覆盖语义与 copy
+            不同，由 workspace_manager 自己决定，handler 不做判断）；
+          * ``restrict_workspace`` 每次调用现取（``_should_restrict_workspace()`` 可能
+            随请求变化，不能提前算一次）；
+          * 错误映射：manager 抛 ValueError → 400 且**原文透传**；其它异常 →
+            日志 ``Workspace <action> error: %s``（日志里的动作名保持 move/copy 各自
+            的原文）+ 500 ``Internal server error``。
+        """
+        try:
+            body = self._read_json_body()
+            if body is None:
+                return
+            
+            paths = body.get('paths')
+            dest_dir = body.get('dest_dir')
+            overwrite = body.get('overwrite', False)
+            
+            if not paths or not isinstance(paths, list):
+                self._send_json_error(400, "Missing or invalid 'paths' field (must be array)")
+                return
+            
+            if not dest_dir:
+                self._send_json_error(400, "Missing 'dest_dir' field")
+                return
+            
+            workspace_mgr = self._get_workspace_manager()
+            result = transfer(
+                workspace_mgr,
+                paths,
+                dest_dir,
+                self._should_restrict_workspace(),
+                overwrite,
+            )
+            self._send_json_response(200, result)
+        except ValueError as e:
+            self._send_json_error(400, str(e))
+        except Exception as e:
+            logger.error("Workspace %s error: %s", action, e)
             self._send_json_error(500, "Internal server error")
 
     def _handle_workspace_move(self) -> None:
         """POST /v1/workspace/move — move multiple files/directories to a destination."""
-        try:
-            body = self._read_json_body()
-            if body is None:
-                return
-            
-            paths = body.get('paths')
-            dest_dir = body.get('dest_dir')
-            overwrite = body.get('overwrite', False)
-            
-            if not paths or not isinstance(paths, list):
-                self._send_json_error(400, "Missing or invalid 'paths' field (must be array)")
-                return
-            
-            if not dest_dir:
-                self._send_json_error(400, "Missing 'dest_dir' field")
-                return
-            
-            workspace_mgr = self._get_workspace_manager()
-            result = workspace_mgr.move_files(paths, dest_dir, restrict_workspace=self._should_restrict_workspace(), overwrite=overwrite)
-            self._send_json_response(200, result)
-        except ValueError as e:
-            self._send_json_error(400, str(e))
-        except Exception as e:
-            logger.error(f"Workspace move error: {e}")
-            self._send_json_error(500, "Internal server error")
+        def transfer(workspace_mgr, paths, dest_dir, restrict_workspace, overwrite):
+            return workspace_mgr.move_files(
+                paths, dest_dir, restrict_workspace=restrict_workspace, overwrite=overwrite
+            )
+
+        self._workspace_transfer("move", transfer)
 
     def _handle_workspace_copy(self) -> None:
         """POST /v1/workspace/copy — copy multiple files/directories to a destination."""
-        try:
-            body = self._read_json_body()
-            if body is None:
-                return
-            
-            paths = body.get('paths')
-            dest_dir = body.get('dest_dir')
-            overwrite = body.get('overwrite', False)
-            
-            if not paths or not isinstance(paths, list):
-                self._send_json_error(400, "Missing or invalid 'paths' field (must be array)")
-                return
-            
-            if not dest_dir:
-                self._send_json_error(400, "Missing 'dest_dir' field")
-                return
-            
-            workspace_mgr = self._get_workspace_manager()
-            result = workspace_mgr.copy_files(paths, dest_dir, restrict_workspace=self._should_restrict_workspace(), overwrite=overwrite)
-            self._send_json_response(200, result)
-        except ValueError as e:
-            self._send_json_error(400, str(e))
-        except Exception as e:
-            logger.error(f"Workspace copy error: {e}")
-            self._send_json_error(500, "Internal server error")
+        def transfer(workspace_mgr, paths, dest_dir, restrict_workspace, overwrite):
+            return workspace_mgr.copy_files(
+                paths, dest_dir, restrict_workspace=restrict_workspace, overwrite=overwrite
+            )
+
+        self._workspace_transfer("copy", transfer)
 
     def _handle_workspace_delete(self) -> None:
         """DELETE /v1/workspace/delete — delete a file or directory."""
@@ -357,7 +379,7 @@ class HandlerWorkspaceMixin:
         except ValueError as e:
             self._send_json_error(400, str(e))
         except Exception as e:
-            logger.error(f"Workspace delete error: {e}")
+            logger.error("Workspace delete error: %s", e)
             self._send_json_error(500, "Internal server error")
 
     def _upload_error_status(self, message: str) -> int:
@@ -427,7 +449,7 @@ class HandlerWorkspaceMixin:
         except ValueError as e:
             self._send_json_error(self._upload_error_status(str(e)), str(e))
         except Exception as e:
-            logger.error(f"Workspace upload init error: {e}")
+            logger.error("Workspace upload init error: %s", e)
             self._send_json_error(500, "SERVER_ERROR: internal server error")
 
     def _handle_workspace_upload_chunk(self, upload_id: str, parallel_id: int) -> None:
@@ -562,7 +584,7 @@ class HandlerWorkspaceMixin:
                     upload_id[:8], parallel_id, chunk['size'], partial, e)
                 self._send_json_error(self._upload_error_status(str(e)), str(e))
                 return
-            except Exception as e:
+            except Exception:
                 with lock:
                     if chunk.get('status') == 'uploading':
                         chunk['status'] = 'pending'
@@ -660,7 +682,7 @@ class HandlerWorkspaceMixin:
                 task = uploads.get(upload_id)
                 if task:
                     task['status'] = 'failed'
-            logger.error(f"Workspace upload complete error: {e}")
+            logger.error("Workspace upload complete error: %s", e)
             self._send_json_error(500, "SERVER_ERROR: internal server error")
 
     def _handle_workspace_upload_cancel(self, upload_id: str) -> None:

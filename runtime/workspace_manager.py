@@ -435,27 +435,8 @@ class WorkspaceManager:
 
             return results
         except Exception as e:
-            logger.error(f"Search failed: {e}")
+            logger.error("Search failed: %s", e)
             return []
-    
-    def get_file_content(self, path: str, restrict_workspace: bool = True) -> bytes:
-        """Get file content for preview or download."""
-        if os.path.isabs(path):
-            file_path = os.path.abspath(path)
-        else:
-            file_path = os.path.abspath(os.path.join(self.workspace_path, path))
-        # Security check: use realpath to verify actual location
-        if restrict_workspace:
-            real_path = os.path.realpath(file_path)
-            if not real_path.startswith(self.workspace_path):
-                raise ValueError("Access denied: path is outside workspace")
-        if not os.path.isfile(file_path):
-            raise ValueError(f"File does not exist: {file_path}")
-        try:
-            with open(file_path, 'rb') as f:
-                return f.read()
-        except PermissionError:
-            raise ValueError(f"Permission denied: {file_path}")
     
     def get_file_info(self, path: str, restrict_workspace: bool = True) -> Dict[str, Any]:
         """Get file information."""
@@ -636,33 +617,68 @@ class WorkspaceManager:
             self._remove_existing_path(dest_path)
         shutil.copy2(src_path, dest_path)
 
-    def move_files(self, paths: list, dest_dir: str, restrict_workspace: bool = True, overwrite: bool = False) -> Dict[str, Any]:
-        """Move multiple files/directories to a destination directory.
-        
-        Returns dict with 'moved' list and 'errors' list.
+    def _bulk_transfer(
+        self,
+        paths: list,
+        dest_dir: str,
+        restrict_workspace: bool,
+        overwrite: bool,
+        *,
+        result_key: str,
+        into_self_error: Optional[str],
+        apply,
+    ) -> Dict[str, Any]:
+        """``move_files`` 与 ``copy_files`` 的共同循环（报告 §4 R7）。
+
+        循环体原本除了「怎么落盘」之外逐字相同：先解析 dest（不是目录就抛
+        ``ValueError``，由 handler 变成 400 原文），再逐个 src：解析（越界的
+        ``ValueError`` 落到下面第一个 catch，变成 per-path error）→ 存在性 →
+        ``samefile`` 自指 → ``overwrite`` 冲突（带 ``conflict: True``，是 200 里的
+        per-path error，不是 HTTP 错误）→ 落盘 → 把 ``get_file_info(new_path,
+        restrict_workspace=False)`` 放进结果列表。四类 catch 保持不变：
+        ``ValueError`` 原文、``PermissionError`` 固定文案、``Exception`` 原文。
+
+        **原样保留、没有顺手统一的差异**：
+
+          * ``into_self_error``：move 有「目录不能移进自己」这道检查，copy
+            **没有**。传文案 = 走检查，传 ``None`` = 跳过。这条不对称是既有行为；
+            给 copy 补上会改变它的错误语义，那是产品/修复决定，不属于去重批次。
+            copy 目录进自己的实测现状（HEAD 与重构后逐项相同，探针见
+            ``/cc/tmp/p1-final/r7_head_vs_now_probe.log``）：目标子目录已存在时
+            会一路嵌套写盘直到 ``RecursionError``（``overwrite=True`` 时是
+            ``OSError`` File name too long），异常被本站点的 ``except Exception``
+            收进 per-path errors，而源目录下已经留下上百层嵌套目录；目标恰好是
+            ``<src>`` 自身（于是 ``new_path = <src>/<basename>``）时反而只嵌一层
+            就报成功。
+          * ``apply``：move 用 ``_move_path_overwrite`` / ``shutil.move``；copy 用
+            ``_copy_path_overwrite`` / ``copytree``（目录）/ ``copy2``（其它）。
+            两边对 ``overwrite`` 的解释不同（move 先删目标再 move；copy 逐子项覆盖
+            写），所以由各站点的 ``apply`` 决定，helper 不做判断。
+          * ``result_key``：``moved`` / ``copied``，响应字段名不变。
         """
         dest_path = self._resolve_path(dest_dir, restrict_workspace)
         if not os.path.isdir(dest_path):
             raise ValueError(f"Destination is not a directory: {dest_dir}")
 
-        moved = []
-        errors = []
-        
+        done: list = []
+        errors: list = []
+
         for src in paths:
             try:
                 src_path = self._resolve_path(src, restrict_workspace)
                 if not os.path.exists(src_path):
                     errors.append({"path": src, "error": f"Path does not exist: {src}"})
                     continue
-                
-                # Prevent moving a directory into itself
-                if os.path.isdir(src_path) and dest_path.startswith(src_path + os.sep):
-                    errors.append({"path": src, "error": "Cannot move a directory into itself"})
+
+                if (into_self_error is not None
+                        and os.path.isdir(src_path)
+                        and dest_path.startswith(src_path + os.sep)):
+                    errors.append({"path": src, "error": into_self_error})
                     continue
-                
+
                 base_name = os.path.basename(src_path)
                 new_path = os.path.join(dest_path, base_name)
-                
+
                 if os.path.exists(new_path) and os.path.samefile(src_path, new_path):
                     errors.append({"path": src, "error": "Source and target are the same path"})
                     continue
@@ -670,66 +686,62 @@ class WorkspaceManager:
                 if os.path.exists(new_path) and not overwrite:
                     errors.append({"path": src, "error": f"Target already exists: {base_name}", "conflict": True})
                     continue
-                
-                if overwrite:
-                    self._move_path_overwrite(src_path, new_path)
-                else:
-                    shutil.move(src_path, new_path)
-                moved.append(self.get_file_info(new_path, restrict_workspace=False))
+
+                apply(src_path, new_path)
+                done.append(self.get_file_info(new_path, restrict_workspace=False))
             except ValueError as e:
                 errors.append({"path": src, "error": str(e)})
             except PermissionError:
                 errors.append({"path": src, "error": f"Permission denied: {src}"})
             except Exception as e:
                 errors.append({"path": src, "error": str(e)})
+
+        return {result_key: done, "errors": errors}
+
+    def move_files(self, paths: list, dest_dir: str, restrict_workspace: bool = True, overwrite: bool = False) -> Dict[str, Any]:
+        """Move multiple files/directories to a destination directory.
         
-        return {"moved": moved, "errors": errors}
+        Returns dict with 'moved' list and 'errors' list.
+        """
+        def apply(src_path: str, new_path: str) -> None:
+            if overwrite:
+                self._move_path_overwrite(src_path, new_path)
+            else:
+                shutil.move(src_path, new_path)
+
+        return self._bulk_transfer(
+            paths,
+            dest_dir,
+            restrict_workspace,
+            overwrite,
+            result_key="moved",
+            into_self_error="Cannot move a directory into itself",
+            apply=apply,
+        )
 
     def copy_files(self, paths: list, dest_dir: str, restrict_workspace: bool = True, overwrite: bool = False) -> Dict[str, Any]:
         """Copy multiple files/directories to a destination directory.
         
         Returns dict with 'copied' list and 'errors' list.
         """
-        dest_path = self._resolve_path(dest_dir, restrict_workspace)
-        if not os.path.isdir(dest_path):
-            raise ValueError(f"Destination is not a directory: {dest_dir}")
+        def apply(src_path: str, new_path: str) -> None:
+            if overwrite:
+                self._copy_path_overwrite(src_path, new_path)
+            elif os.path.isdir(src_path):
+                shutil.copytree(src_path, new_path)
+            else:
+                shutil.copy2(src_path, new_path)
 
-        copied = []
-        errors = []
-        
-        for src in paths:
-            try:
-                src_path = self._resolve_path(src, restrict_workspace)
-                if not os.path.exists(src_path):
-                    errors.append({"path": src, "error": f"Path does not exist: {src}"})
-                    continue
-                
-                base_name = os.path.basename(src_path)
-                new_path = os.path.join(dest_path, base_name)
-                
-                if os.path.exists(new_path) and os.path.samefile(src_path, new_path):
-                    errors.append({"path": src, "error": "Source and target are the same path"})
-                    continue
-
-                if os.path.exists(new_path) and not overwrite:
-                    errors.append({"path": src, "error": f"Target already exists: {base_name}", "conflict": True})
-                    continue
-                
-                if overwrite:
-                    self._copy_path_overwrite(src_path, new_path)
-                elif os.path.isdir(src_path):
-                    shutil.copytree(src_path, new_path)
-                else:
-                    shutil.copy2(src_path, new_path)
-                copied.append(self.get_file_info(new_path, restrict_workspace=False))
-            except ValueError as e:
-                errors.append({"path": src, "error": str(e)})
-            except PermissionError:
-                errors.append({"path": src, "error": f"Permission denied: {src}"})
-            except Exception as e:
-                errors.append({"path": src, "error": str(e)})
-        
-        return {"copied": copied, "errors": errors}
+        return self._bulk_transfer(
+            paths,
+            dest_dir,
+            restrict_workspace,
+            overwrite,
+            result_key="copied",
+            # copy 侧原本就没有「移进自己」这道检查，保持原样（见 _bulk_transfer）。
+            into_self_error=None,
+            apply=apply,
+        )
 
     def is_paste_directory(self, path: str) -> bool:
         """Return True if *path* lies inside the clipboard paste directory.
@@ -954,25 +966,6 @@ class WorkspaceManager:
 # ---------------------------------------------------------------------------
 
 _FILE_REF_RE = re.compile(r"<file>\s*([^<]+?)\s*</file>")
-
-
-def _resolve_workspace_file(ref_path: str, workspace: str) -> str:
-    """Resolve a <file> path and ensure it is inside the given workspace."""
-    raw = ref_path.strip()
-    if not raw:
-        raise ValueError("Empty workspace file reference")
-
-    if os.path.isabs(raw):
-        file_path = os.path.realpath(raw)
-    else:
-        file_path = os.path.realpath(os.path.join(workspace, raw.lstrip("/\\")))
-
-    workspace_real = os.path.realpath(workspace)
-    if os.path.commonpath([workspace_real, file_path]) != workspace_real:
-        raise ValueError(f"Access denied: file reference is outside workspace: {ref_path}")
-    if not os.path.isfile(file_path):
-        raise ValueError(f"Referenced file does not exist: {ref_path}")
-    return file_path
 
 
 def _decode_text(raw: bytes) -> str:
