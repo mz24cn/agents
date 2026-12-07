@@ -15,6 +15,9 @@
    * and the theme; the options replace the usual two buttons because they are the
    * choices, not an OK/Cancel decoration.
    */
+  // onCancel 目前没有被调用：取消路径实际走 dismiss() -> onChoose({ value: null, dismissed: true })，
+  // 与 ChatPage 传给 onCancel 的回调等价。保留解构是为了不破坏调用点的 prop 约定。
+  // eslint-disable-next-line no-unused-vars -- 有意保留的 prop 契约（见上）
   let { open, request = null, onChoose, onCancel, otherWaiting = 0 } = $props()
 
   let highlight = $state(0)

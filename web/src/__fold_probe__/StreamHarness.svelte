@@ -4,7 +4,10 @@
   import MessageList from '../components/chat/MessageList.svelte'
 
   let { streamRef, initial = [] } = $props()
+  // svelte-ignore state_referenced_locally
   let messages = $state(initial)
+  // 流式测试替身：harness 由测试逐个新建，capturing 传入的 ref/setter 是有意的。
+  // svelte-ignore state_referenced_locally
   streamRef.set = (next) => { messages = next }
 </script>
 

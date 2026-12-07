@@ -136,7 +136,7 @@
         <span class="agent-name">{agent.nickname}</span>
       {/if}
     {:else}
-      <span class="agent-name">{selectedAgentIds.length} {t('agentsSelected') || 'agents selected'}</span>
+      <span class="agent-name">{selectedAgentIds.length} {t('agentsSelected')}</span>
     {/if}
     <span class="arrow">{expanded ? '▲' : '▼'}</span>
   </button>
@@ -295,11 +295,6 @@
   .agent-item.selected:hover {
     background: color-mix(in srgb, var(--primary, #4a9eff) 80%, black);
     color: white;
-  }
-  .agent-icon {
-    flex-shrink: 0;
-    width: 16px;
-    height: 16px;
   }
   .agent-icon-placeholder {
     width: 16px;

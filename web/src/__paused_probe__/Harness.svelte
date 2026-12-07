@@ -11,6 +11,8 @@
   let isStreaming = $state(true)
   let isPaused = $derived(!!sessionId && backendPausedSessions.has(sessionId))
   let pauseRequested = $derived(!!sessionId && pauseRequestedSessions.has(sessionId))
+  // 暂停测试替身：同上，ref 由测试注入且每次挂载都是新对象。
+  // svelte-ignore state_referenced_locally
   eventsRef.events = ({ status }) => {
     if (status === 'paused') {
       isStreaming = false

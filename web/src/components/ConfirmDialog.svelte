@@ -33,11 +33,16 @@
 </script>
 
 {#if open}
-  <!-- svelte-ignore a11y_click_events_have_key_events a11y_no_static_element_interactions -->
-  <div class="overlay" onclick={onCancel}>
+  <!-- 遮罩本身只是「点外面 = 取消」的命中区，语义上无内容 → 明确标注 presentation。
+       面板自身是真 dialog：补 role/aria-modal/aria-label 与可编程聚焦（tabindex=-1），
+       这样 Esc/按钮焦点循环有落点，读屏也能报出标题。 -->
+  <div class="overlay" role="presentation" onclick={onCancel}>
     <!-- Clicking inside the panel must not close it; Escape and the buttons do. -->
-    <!-- svelte-ignore a11y_click_events_have_key_events a11y_no_static_element_interactions -->
-    <div class="dialog" onclick={(e) => e.stopPropagation()}>
+    <!-- 这里的 click 只是「面板内的点击不要冒泡到遮罩」的守卫，不是可操作控件，
+         没有对应的键盘动作（键盘走 window 上的 Esc 处理），所以只豁免这一条。 -->
+    <!-- svelte-ignore a11y_click_events_have_key_events -->
+    <div class="dialog" role="dialog" aria-modal="true" tabindex="-1" aria-label={title}
+         onclick={(e) => e.stopPropagation()}>
       <h3 class="dialog-title">{title}</h3>
       {#if message}
         <p class="dialog-message">{message}</p>

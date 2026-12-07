@@ -13,7 +13,7 @@
  * second message — and the menu path and a synchronous failure reach exactly
  * that state.
  */
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
+import { describe, it, expect, beforeEach, afterEach } from 'vitest'
 import { mount, unmount, flushSync } from 'svelte'
 import ChatInput from './ChatInput.svelte'
 import { setLang } from '../../lib/i18n.svelte.js'

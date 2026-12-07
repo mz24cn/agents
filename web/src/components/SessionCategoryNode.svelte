@@ -63,6 +63,9 @@
   const displayName = $derived(
     nodeKind === 'category'
       ? node.name
+      // 这里**有意**把变体选择器 FE0F / 零宽连接符 200D 放进字符类：后端把 emoji 烘进节点名，
+      // 要整串剥掉前缀。no-misleading-character-class 对这个场景是误报。
+      // eslint-disable-next-line no-misleading-character-class
       : (node.name.replace(/^[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}\u{FE0F}\u{200D}\s]+/u, '').trim() || node.name),
   )
 

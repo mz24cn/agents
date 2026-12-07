@@ -10,7 +10,6 @@ describe('paused state reactivity chain', () => {
     const refs = {}
     mount(Harness, { target, props: { sessionId: 's1', eventsRef: refs } })
     flushSync()
-    const span = () => target.querySelector('span')
     console.log('BEFORE: ' + JSON.stringify(target.textContent.slice(0, 140)))
     expect(target.innerHTML).toContain('⏹')
     refs.events({ status: 'paused' })

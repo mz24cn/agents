@@ -74,6 +74,9 @@
       }
     }
 
+    // contenteditable 编辑器必须由命令式 DOM 管理（光标、IME、file chip 都是真节点），
+    // Svelte 模板无法接管它 —— 这里的 DOM 操作是有意的。
+    // eslint-disable-next-line svelte/no-dom-manipulating
     editorEl.replaceChildren(fragment)
     lastRenderedText = source
     // The live ASR run was part of the old DOM; a later partial starts a new
@@ -518,14 +521,21 @@
       onpaste={handlePaste}
     ></div>
     {#if mentionMenuOpen && filteredAgents.length > 0}
-      <div 
+      <!-- 这张 @ 名单是纯键盘/鼠标混合导航：上下键与 Enter 由输入框的 handleKeydown 驱动，
+           条目本身不是可聚焦控件（焦点始终留在输入框），所以语义上按 listbox/option 标注。 -->
+      <div
         class="mention-menu"
         style={mentionMenuStyle}
+        role="listbox"
+        tabindex="-1"
       >
         {#each filteredAgents as agent, index}
           <div
             class="mention-item"
             class:selected={index === mentionSelectedIndex}
+            role="option"
+            aria-selected={index === mentionSelectedIndex}
+            tabindex="-1"
             onmousedown={(e) => {
               e.preventDefault()
               selectAgent(agent)

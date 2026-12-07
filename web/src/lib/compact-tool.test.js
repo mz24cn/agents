@@ -129,7 +129,7 @@ describe('compactToolDisplay: exec tools', () => {
   it('keeps a quoted argument containing spaces as one word', () => {
     const display = compactToolDisplay({
       name: 'exec_shell',
-      arguments: { command: `grep -n "op=push\\|op = \\"push\\"\\|\\"Unsu\\\"" runtime/handler_api.py` },
+      arguments: { command: `grep -n "op=push\\|op = \\"push\\"\\|\\"Unsu\\"" runtime/handler_api.py` },
     })
     expect(display.label.startsWith('grep op=push\\|op = \\"push\\"\\|')).toBe(true)
     expect(display.label.endsWith('runtime/handler_api.py')).toBe(false)

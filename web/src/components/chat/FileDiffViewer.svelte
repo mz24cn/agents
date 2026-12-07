@@ -1,6 +1,8 @@
 <script>
   import { t } from '../../lib/i18n.svelte.js'
 
+  // turnKey 是调用方传进来的 prop 契约（渲染哪一轮 diff），组件自身当前不回读它。
+  // eslint-disable-next-line no-unused-vars -- 删掉解构会破坏调用点约定，保留签名
   let { files = [], turnKey = '' } = $props()
 
   // Track which files are expanded
@@ -111,16 +113,10 @@
     return result
   }
 
-  function getChangeIcon(changeType) {
-    if (changeType === 'added') return '+'
-    if (changeType === 'deleted') return '-'
-    return '~'
-  }
-
   function getChangeLabel(changeType) {
-    if (changeType === 'added') return t('fileAdded') || 'added'
-    if (changeType === 'deleted') return t('fileDeleted') || 'deleted'
-    return t('fileModified') || 'modified'
+    if (changeType === 'added') return t('fileAdded')
+    if (changeType === 'deleted') return t('fileDeleted')
+    return t('fileModified')
   }
 
   function formatModified(value) {
@@ -143,15 +139,13 @@
       : '\u2014'
   }
 
-  let allExpanded = $derived(Object.keys(expandedFiles).length === 0 ? false :
-    files.length > 0 && files.every(f => expandedFiles[f.path]))
 </script>
 
 <div class="file-diff-viewer">
   <div class="diff-header">
     <span class="diff-title">{t('fileChanges')} ({files.length})</span>
     <div class="diff-header-actions">
-      <button class="toggle-all-btn" onclick={toggleViewMode} title={viewMode === 'unified' ? (t('splitView') || 'Split view') : (t('unifiedView') || 'Unified view')}>
+      <button class="toggle-all-btn" onclick={toggleViewMode} title={viewMode === 'unified' ? t('splitView') : t('unifiedView')}>
         {viewMode === 'unified' ? '\u2261' : '\u25d6'}
       </button>
       <button class="toggle-all-btn" onclick={expandAll}>{t('expandAll')}</button>
@@ -173,7 +167,7 @@
         {#if expandedFiles[file.path]}
           <div class="file-diff-content">
             {#if !file.diff}
-              <div class="diff-empty">{t('noChanges') || 'No changes'}</div>
+              <div class="diff-empty">{t('noChanges')}</div>
             {:else if viewMode === 'unified'}
               <!-- ===== UNIFIED VIEW ===== -->
               <div class="diff-view">

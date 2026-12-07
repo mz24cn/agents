@@ -129,7 +129,7 @@ describe('terminal mux hub', () => {
 
   it('keeps hidden terminals attached and re-opens them after a socket loss', () => {
     const a = open('sess-a')
-    const b = open('sess-b')
+    open('sess-b')
     const ws = FakeWebSocket.instances[0]
     ws.accept()
 

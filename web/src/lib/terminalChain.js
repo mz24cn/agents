@@ -14,6 +14,8 @@
 // - 最后一层发出后直接 done（psql 密码之类由用户在终端里自行完成）。
 // - 链状态变化通过 onState 通知 UI 状态条。
 
+// ANSI 序列里的 \x1b / \x07 就是匹配目标，no-control-regex 在这个正则上是误报
+// eslint-disable-next-line no-control-regex
 const ANSI = /\x1b\[[0-9;?]*[0-9;]*[a-zA-Z@`~]|\x1b\][^\x07\x1b]*(\x07|\x1b\\)|\x1b[=>()]|\x1b[0-9;]*[0-9]*[a-zA-Z]/g
 
 export function stripAnsi(text) {
@@ -25,7 +27,7 @@ export function stripAnsi(text) {
 export function looksLikePrompt(tail) {
   const t = String(tail || '').trimEnd()
   if (!t) return false
-  return /[\$#>%]\s*$/.test(t) || /PS [^\n]*>\s*$/.test(t)
+  return /[$#>%]\s*$/.test(t) || /PS [^\n]*>\s*$/.test(t)
 }
 
 // 需要用户手工应答的提示（密码、口令、host key 确认等）。这些提示不要求

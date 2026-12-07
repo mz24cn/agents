@@ -71,7 +71,7 @@ function nameOf(key) {
 }
 
 /** Group a tool list into `Map<key, tools[]>`, in display order. */
-export function groupTools(tools, labels) {
+export function groupTools(tools, _labels) {
   const map = new Map();
   for (const tool of tools) {
     const key = groupKeyOf(tool);
