@@ -1,5 +1,5 @@
 # Feature: 在线更新, Scenario: SETUP_SOURCE 指向一个静态发布站（…/releases/latest）
-"""公开安装出来的实例，怎么还能「检查更新 → 立即更新」。
+"""公开安装出来的实例，怎么还能「检查更新 → 更新」。
 
 公开 release 页面上没有任何东西在跑：那里只有 ``agent-service-setup.sh`` 这样的
 文件。而在线更新原本依赖两个动态请求——

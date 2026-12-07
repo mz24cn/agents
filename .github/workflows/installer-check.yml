@@ -15,6 +15,51 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # 审计 §4.6 FE-12：前端测试以前只在开发者机器上跑，CI 一次都没跑过 —— web/ 改坏了
+  # 也照样打安装包。独立成 job 而不是塞进 smoke：npm ci / vitest 失败时，安装包冒烟的
+  # 结果仍然单独可读（两边失败原因完全不同）。装依赖用 npm ci 走 web/package-lock.json，
+  # 与发布工作流同一把锁。
+  web-tests:
+    name: Web tests
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Install (lockfile-faithful)
+        run: npm ci
+      # 审计 §9「零 linter」/ Q7：ESLint 9 flat config + eslint-plugin-svelte（web/eslint.config.js）。
+      # `--max-warnings=36` 是棘轮：36 = 接入时 svelte/require-each-key 的存量告警数，只许降不许升；
+      # 新增 lint 错误或超出存量的告警都会红。规则取舍理由写在配置注释里，不靠 disable 压错误。
+      - name: Lint (eslint)
+        run: npm run lint
+      - name: Unit tests (vitest)
+        run: npm test
+
+  # 前后端接口契约：web/src/lib/api.js 的每个 /v1 调用点都要在后端路由表里命中同一动词
+  # （tests/test_frontend_api_paths.py），外加路由表自身不烂（test_route_table_guard.py）。
+  # 这两个守卫跨 web/ 与 runtime/，所以不在任何带 paths 过滤的 job 里 —— 本工作流对
+  # 每次 push / PR 全量触发，覆盖 web/、共享配置与后端路由三处改动。
+  # 只跑这两个文件，不跑整套后端测试（CI 目前还没有后端测试 job，那是另一件事）。
+  api-contract:
+    name: API path contract
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install pytest
+        run: python3 -m pip install --quiet pytest
+      - name: Frontend/backend path contract + route table guard
+        run: python3 -m pytest tests/test_frontend_api_paths.py tests/test_route_table_guard.py -q
+
   smoke:
     runs-on: ubuntu-latest
     steps:
