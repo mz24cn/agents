@@ -1,4 +1,5 @@
 import { t } from './i18n.svelte.js'
+import { auth } from './api.js'
 
 export const authDialog = $state({
   open: false,
@@ -10,12 +11,6 @@ export const authDialog = $state({
 let pendingLogin = null
 let pendingResolve = null
 let pendingReject = null
-
-function authErrorMessage(data) {
-  const code = data?.error
-  if (code === 'invalid_password') return t('authInvalidPassword')
-  return t('authLoginFailed')
-}
 
 export function ensureAuthenticated() {
   if (pendingLogin) return pendingLogin
@@ -54,21 +49,20 @@ export async function submitAuthLogin() {
   authDialog.submitting = true
   authDialog.error = ''
   try {
-    const res = await fetch('/v1/auth/login', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ password: authDialog.password }),
-    })
-    let data = null
-    try { data = await res.json() } catch { data = null }
-    if (!res.ok) {
-      authDialog.error = authErrorMessage(data)
-      authDialog.submitting = false
-      return
-    }
+    // 登录也走 api.js（§10 P1-13）：apiFetch 的「401 → 登录 → 重试」把 /v1/auth/login
+    // 显式排除在外，就是为了让这条路径能挂在同一个 wrapper 下而不会自己套自己。
+    await auth.login(authDialog.password)
     finishLogin(true)
   } catch (err) {
-    authDialog.error = err?.message || t('authLoginFailed')
+    if (err?.status) {
+      // 后端答了但答错：只有 invalid_password 有专属文案，其余（429/500/…）不直接把
+      // 后端文案丢给用户，和改动前 authErrorMessage(data) 的口径一致。
+      authDialog.error = err.code === 'invalid_password' ? t('authInvalidPassword') : t('authLoginFailed')
+    } else {
+      // 请求根本没到后端（后端刚重启 / 断网）：这时 err.message 是「Failed to fetch」这类
+      // 传输层原因，原样显示才有排查价值，改动前也是这么做的。
+      authDialog.error = err?.message || t('authLoginFailed')
+    }
     authDialog.submitting = false
   }
 }

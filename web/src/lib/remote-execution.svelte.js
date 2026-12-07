@@ -22,7 +22,7 @@
  * session deletion also stays on the parent (fire-and-forget child cleanup).
  */
 
-import { remoteEnv } from './api.js'
+import { apiFetch, remoteEnv } from './api.js'
 
 /** Active binding for the current chat session.
  *  sessionId: string | null — the session this binding applies to
@@ -216,6 +216,10 @@ function throwRemoteError(res, data) {
  * @returns {Promise<any>} parsed JSON
  */
 export async function remoteRequest(method, path, body = null) {
+  // 这里刻意不套 apiFetch：buildRemoteUrl 给出的是绝对地址（母端 /v1/env-proxy/{id}/…
+  // 再由母端转发到子端），apiFetch 的「401 → 弹母端登录框 → 重试」只对本站相对路径
+  // 成立；桥请求的 401/502 说的是子端或转发链路，拿母端登录框去解会指错方向。
+  // JSON 解析失败、非 2xx 的报错形状也由 throwRemoteError 单独定义（保留 status/code）。
   // 同源桥请求：母端自身的会话凭据（cookie）就是认证，子端 token 由母端在
   // 转发时注入，浏览器不需要携带任何子端凭据。
   const url = buildRemoteUrl(path)
@@ -248,7 +252,8 @@ export const remoteWorkspace = {
     if (nameFilter) params.set('name_filter', nameFilter)
     return remoteRequest('GET', `/v1/workspace/list?${params.toString()}`)
   },
-  tree: (path) => remoteRequest('GET', `/v1/workspace/tree?path=${encodeURIComponent(path)}`),
+  // Mirror of api.js `workspace`: there is no `/v1/workspace/tree` route on the
+  // backend (local or env-proxy), so the tree is only ever walked via children.
   children: (path) => remoteRequest('GET', `/v1/workspace/children?path=${encodeURIComponent(path)}`),
   search: (path, query, nameFilter = '') => {
     const params = new URLSearchParams({ path, query })
@@ -374,7 +379,10 @@ export function destroyRemoteTerminal(sessionId) {
  * sessions: the active binding belongs to another session).
  */
 export function destroyTerminalInEnv(envId, sessionId) {
-  return fetch(envProxyPrefix(envId) + `/v1/terminals/${encodeURIComponent(sessionId)}`, {
+  // 与 remoteRequest 不同，这里拼的是本站相对桥路径（/v1/env-proxy/{envId}/v1/terminals/…），
+  // 所以走 apiFetch（FE-07）：401 说明的是母端会话过期，登录一次再重试才是对的；
+  // 状态判定与告警形状保持原样，不改成 request()，因为调用方要的是「失败也不抛出」。
+  return apiFetch(envProxyPrefix(envId) + `/v1/terminals/${encodeURIComponent(sessionId)}`, {
     method: 'DELETE',
   })
     .then(res => (res.ok ? null : Promise.reject(new Error(`DELETE terminal: ${res.status}`))))

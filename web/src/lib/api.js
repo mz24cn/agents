@@ -6,6 +6,7 @@
  */
 
 import { ensureAuthenticated } from './auth-state.svelte.js'
+import { createSseLineReader } from './sse-reader.js'
 
 function streamDebug(event, details = {}) {
   try {
@@ -188,7 +189,6 @@ export const tools = {
   test:        (config)            => request('POST',   '/v1/tools/test', config),
   update:      (toolId, config)    => request('PUT',    `/v1/tools/${toolId}`, config),
   delete:      (toolId)            => request('DELETE', `/v1/tools/${toolId}`),
-  batchDelete: (toolIds)           => request('DELETE', '/v1/tools/batch', { tool_ids: toolIds }),
   /**
    * Direct tool call test (POST /v1/tools/call).
    * Unlike the other helpers: on success the backend returns the raw result
@@ -288,16 +288,11 @@ export function inferStream(body, onMessage, onDone, onError, onInit = null, onS
           },
         )
       }
-      const reader = res.body.getReader()
-      const decoder = new TextDecoder()
-      let buffer = ''
       let currentEvent = 'message'
       let currentId = null
-      // Lines of the chunk that carried the `init` event and came after it. They
-      // are normally replayed by the frame channel (its cursor starts at the
-      // sequence the init reported), but if the take-over fails they must be fed
-      // through this stream instead of being dropped.
-      let deferredLines = []
+      // 承载 `init` 事件的那个分块里，init 之后剩下的行正常情况下由 frame channel
+      // 重放（它的游标从 init 报的序号开始），但接管失败时必须从这条流补交付，
+      // 而不是丢掉 —— halt/resume 由 lib/sse-reader.js 负责记账。
 
       /** Consumes one SSE line. Returns 'done', 'handed-off' or null. */
       function consumeLine(line) {
@@ -378,12 +373,9 @@ export function inferStream(body, onMessage, onDone, onError, onInit = null, onS
                   onHandoffFallback?.(data.session_id, afterSeq)
                 }
                 handedOff = false
-                const pending = deferredLines
-                deferredLines = []
-                for (const pendingLine of pending) {
-                  if (consumeLine(pendingLine) === 'done') return
-                }
-                pump()
+                // 接管失败：这条 POST 又成回数据面。被 halt 留下的行由读取器按同一套
+                // 行处理补交付，然后继续读 —— 不再自己存 deferredLines。
+                void stream.resume()
               })
             return 'handed-off'
           }
@@ -393,40 +385,40 @@ export function inferStream(body, onMessage, onDone, onError, onInit = null, onS
         return null
       }
 
-      function pump() {
-        reader.read().then(({ done, value }) => {
-          if (done) {
-            if (!handedOff) onError(new Error('Inference stream ended before [DONE]'))
-            return
+      // 字节 → 行（含 UTF-8 分块、CRLF、结尾无换行、reader 释放）见 lib/sse-reader.js；
+      // 这里只留 SSE 字段语义与 post-init handoff 状态机。'halt' = 「这条连接到此停住」：
+      // 同一个分块里剩下的行交给读取器，接管失败时由 stream.resume() 补交付。
+      const stream = createSseLineReader(res, {
+        onLine: (line) => {
+          const outcome = consumeLine(line)
+          if (outcome === 'done') {
+            // [DONE]：停读并把 reader/连接交回去
+            void stream.stop()
+            return 'halt'
           }
-          buffer += decoder.decode(value, { stream: true })
-          const lines = buffer.split('\n')
-          // Keep the last (possibly incomplete) line in the buffer
-          buffer = lines.pop() || ''
-          for (let index = 0; index < lines.length; index++) {
-            const outcome = consumeLine(lines[index])
-            if (outcome === 'done') return
-            if (outcome === 'handed-off') {
-              // Reading stops here on purpose: the channel owns the session from
-              // now on. The rest of this chunk is remembered so a failed
-              // take-over can still deliver them itself.
-              deferredLines = lines.slice(index + 1)
-              return
-            }
+          if (outcome === 'handed-off') {
+            // Reading stops here on purpose: the channel owns the session from
+            // now on. The rest of this chunk is kept by the reader so a failed
+            // take-over can still deliver it (stream.resume()).
+            return 'halt'
           }
-          pump()
-        }).catch((err) => {
+          return undefined
+        },
+        onEof: () => {
+          if (!handedOff) onError(new Error('Inference stream ended before [DONE]'))
+        },
+        onError: (err) => {
           // AbortError is expected when user cancels — treat as clean done.
           // It is also how the deliberate post-init handoff ends this stream.
-          if (err.name === 'AbortError') {
+          if (err?.name === 'AbortError') {
             if (!handedOff) onDone()
           } else {
             onError(err)
           }
-        })
-      }
+        },
+      })
 
-      pump()
+      void stream.start()
     })
     .catch((err) => {
       if (err.name === 'AbortError') {
@@ -476,16 +468,6 @@ export async function abortInferStream(sessionId, action = 'stop') {
 }
 
 /**
- * Soft-pause a running inference (see abortInferStream action 'pause').
- * The generation stops at its next round boundary and the session status
- * becomes "paused"; resume later with a normal continuation request
- * (resumeInferStream) or a plain new message.
- */
-export async function pauseInferStream(sessionId) {
-  await abortInferStream(sessionId, 'pause')
-}
-
-/**
  * Lazily check whether a session rests in a soft pause that survived an
  * agentsvc restart (GET /v1/infer/pause-status). The backend inspects only
  * this session's resume_state.json sidecar — O(1), independent of how many
@@ -529,6 +511,19 @@ export async function interjectInfer(sessionId, content, timestamp) {
   } catch {
     return null
   }
+}
+
+/**
+ * 本地 PTY 终端的 REST 生命周期。
+ *
+ * WS 帧在 Terminal.svelte 的通道里，这里只有「关掉服务端 PTY、抹掉会话 meta 里的
+ * terminal 标记」这一条 DELETE。它原先是 ChatPage 里的一条裸 fetch（FE-07）：401 时
+ * 不会触发登录重试，母端 meta 就悄悄没被抹掉，刷新后这条会话自己又起一个 shell。
+ * 会话绑定到子环境时母端注册表里没有这条 PTY，请求会 404，但标记照样被清 —— 调用方
+ * 需要继续忽略失败（见 runtime/handler_base.py 的 _handle_delete_terminal）。
+ */
+export const terminals = {
+  remove: (sessionId) => request('DELETE', `/v1/terminals/${encodeURIComponent(sessionId)}`),
 }
 
 /** 环境变量 API */
@@ -1298,6 +1293,23 @@ function framesConnect() {
   hub.controller = new AbortController()
   hub.lastByteAt = Date.now()
   streamDebug('frames_connect', { conn: hub.conn, generation, sessions: hub.entries.size })
+  // 连接失败（fetch 失败或读流失败）走同一条收尾。尤其 handoff 那边在等这条连接的结果：
+  // 无论哪种失败都必须 framesResolveReady(false)，否则 POST 发起方只能干等自己的超时。
+  const handleStreamFailure = (err) => {
+    if (generation !== hub.generation) return
+    hub.connected = false
+    hub.connecting = false
+    // Nobody may wait on a connection that is never going to happen: release
+    // the hand-off waiters so the POST initiator can decide to keep carrying
+    // the session itself instead of sitting on its own timeout.
+    framesResolveReady(false)
+    if (err?.name !== 'AbortError') {
+      hub.lastError = err
+      framesDispatchError(err)
+    }
+    // The reconciler retries; no per-error timer, and nothing is retried for a
+    // page that has nothing left to route.
+  }
   apiFetch(`/v1/sessions/frames?conn=${encodeURIComponent(hub.conn)}`, { signal: hub.controller.signal })
     .then((res) => {
       if (generation !== hub.generation) return
@@ -1311,14 +1323,14 @@ function framesConnect() {
       for (const entry of hub.entries.values()) framesSubscribeCommand(entry)
       framesResolveReady(true)
 
-      const reader = res.body.getReader()
-      const decoder = new TextDecoder()
-      let buffer = ''
+      // 字节 → 行见 lib/sse-reader.js；这里只留 frames 的字段语义（event: / data:）。
       let currentEvent = 'message'
-
-      const pump = () => reader.read().then(({ done, value }) => {
-        if (generation !== hub.generation) return
-        if (done) {
+      const stream = createSseLineReader(res, {
+        isStale: () => generation !== hub.generation,
+        // Any bytes (including SSE comment heartbeats) prove the connection is
+        // still delivering data.
+        onBytes: () => { hub.lastByteAt = Date.now() },
+        onEof: () => {
           streamDebug('frames_eof', { generation })
           hub.connected = false
           hub.connecting = false
@@ -1326,15 +1338,9 @@ function framesConnect() {
           framesDispatchError(hub.lastError)
           // No backoff timer: the reconciler tick re-opens the channel from each
           // session's own cursor, whether or not this tab is in the foreground.
-          return
-        }
-        // Any bytes (including SSE comment heartbeats) prove the connection is
-        // still delivering data.
-        hub.lastByteAt = Date.now()
-        buffer += decoder.decode(value, { stream: true })
-        const lines = buffer.split('\n')
-        buffer = lines.pop() || ''
-        for (const line of lines) {
+        },
+        onError: handleStreamFailure,
+        onLine: (line) => {
           const trimmed = line.trim()
           if (trimmed.startsWith('event:')) {
             currentEvent = trimmed.slice(6).trim()
@@ -1347,27 +1353,12 @@ function framesConnect() {
           } else if (!trimmed) {
             currentEvent = 'message'
           }
-        }
-        return pump()
+        },
       })
 
-      return pump()
+      return stream.start()
     })
-    .catch((err) => {
-      if (generation !== hub.generation) return
-      hub.connected = false
-      hub.connecting = false
-      // Nobody may wait on a connection that is never going to happen: release
-      // the hand-off waiters so the POST initiator can decide to keep carrying
-      // the session itself instead of sitting on its own timeout.
-      framesResolveReady(false)
-      if (err?.name !== 'AbortError') {
-        hub.lastError = err
-        framesDispatchError(err)
-      }
-      // The reconciler retries; no per-error timer, and nothing is retried for a
-      // page that has nothing left to route.
-    })
+    .catch(handleStreamFailure)
 }
 
 /**
@@ -1615,26 +1606,6 @@ function hubDispatchError(err) {
   }
 }
 
-function hubDeliverLate(sid, entry) {
-  const queue = sessionEventsHub.pending.get(sid) || []
-  sessionEventsHub.pending.delete(sid)
-  const { onEvent, onError } = entry
-  const lastError = sessionEventsHub.lastError
-  // 顺序与"当时立即订阅"一致：init（若已到达）→ init 后已缓冲的事件 → 错误
-  if (sessionEventsHub.lastInit && sessionEventsHub.bufferInitSeq === sessionEventsHub.generation) {
-    const replay = (ev) => {
-      try { onEvent(ev) } catch (err) { console.warn('[sessionEventsHub] listener error', err) }
-    }
-    replay(sessionEventsHub.lastInit)
-    for (const ev of sessionEventsHub.buffer) replay(ev)
-  }
-  for (const ev of queue) {
-    try { onEvent(ev) } catch (err) { console.warn('[sessionEventsHub] listener error', err) }
-  }
-  if (lastError) {
-    try { onError?.(lastError) } catch { /* ignore */ }
-  }
-}
 
 function hubConnect() {
   const hub = sessionEventsHub
@@ -1647,32 +1618,40 @@ function hubConnect() {
   hub.controller = new AbortController()
   hub.lastByteAt = Date.now()
   streamDebug('events_connect', { generation })
+  // 连接失败（fetch 失败或读流失败）走同一条收尾：hub 状态复位 + 通知订阅者，
+  // 重连交给对账循环，不在这里另起一个退避定时器。
+  const handleStreamFailure = (err) => {
+    if (generation !== hub.generation) return
+    hub.connecting = false
+    hub.controller = null
+    if (err?.name !== 'AbortError') {
+      hub.lastError = err
+      hubDispatchError(err)
+    }
+    // The reconciler retries; no per-error timer.
+  }
   apiFetch('/v1/sessions/events', { signal: hub.controller.signal })
     .then((res) => {
       if (generation !== hub.generation) return
       if (!res.ok) throw new Error(`Session events request failed: ${res.status}`)
-      const reader = res.body.getReader()
-      const decoder = new TextDecoder()
-      let buffer = ''
-
-      const pump = () => reader.read().then(({ done, value }) => {
-        if (generation !== hub.generation) return
-        if (done) {
+      // 字节 → 行（UTF-8 分块、CRLF、结尾无换行、reader 释放）见 lib/sse-reader.js；
+      // 这里只留 events 这条流的字段语义（只认 data:）。
+      const stream = createSseLineReader(res, {
+        // 连接已换代：不再交付任何一帧，底层流由读取器取消并释放
+        isStale: () => generation !== hub.generation,
+        // Includes SSE comment heartbeats. Any bytes prove that this
+        // connection is still delivering data through the proxy/browser.
+        onBytes: () => { hub.lastByteAt = Date.now() },
+        onEof: () => {
           streamDebug('events_eof', { generation })
           hub.connecting = false
           hub.controller = null
           hub.lastError = new Error('Session events stream closed')
           hubDispatchError(hub.lastError)
           // The reconciler re-opens it; no backoff timer of its own.
-          return
-        }
-        // Includes SSE comment heartbeats. Any bytes prove that this
-        // connection is still delivering data through the proxy/browser.
-        hub.lastByteAt = Date.now()
-        buffer += decoder.decode(value, { stream: true })
-        const lines = buffer.split('\n')
-        buffer = lines.pop() || ''
-        for (const line of lines) {
+        },
+        onError: handleStreamFailure,
+        onLine: (line) => {
           const trimmed = line.trim()
           if (trimmed.startsWith('data: ')) {
             const payload = trimmed.slice(6).trim()
@@ -1690,23 +1669,13 @@ function hubConnect() {
               // skip malformed JSON
             }
           }
-        }
-        return pump()
+        },
       })
 
       hub.connecting = false
-      return pump()
+      return stream.start()
     })
-    .catch((err) => {
-      if (generation !== hub.generation) return
-      hub.connecting = false
-      hub.controller = null
-      if (err.name !== 'AbortError') {
-        hub.lastError = err
-        hubDispatchError(err)
-      }
-      // The reconciler retries; no per-error timer.
-    })
+    .catch(handleStreamFailure)
 }
 
 /**
@@ -1923,7 +1892,6 @@ export function resolveRemoteEnvLogo(envId, logo, origin = typeof location !== '
 /** AI代理 API */
 export const agents = {
   list:   (from_disk = false) => request('GET',    '/v1/agents' + (from_disk ? '?from_disk=true' : '')),
-  get:    (agentId)       => request('GET',    `/v1/agents/${encodeURIComponent(agentId)}`),
   create: (data)          => request('POST',   '/v1/agents', data),
   update: (agentId, data) => request('PUT',    `/v1/agents/${encodeURIComponent(agentId)}`, data),
   delete: (agentId)       => request('DELETE', `/v1/agents/${encodeURIComponent(agentId)}`),
@@ -1997,7 +1965,8 @@ export const workspace = {
     if (nameFilter) params.set('name_filter', nameFilter)
     return request('GET', `/v1/workspace/list?${params.toString()}`)
   },
-  tree:     (path) => request('GET', `/v1/workspace/tree?path=${encodeURIComponent(path)}`),
+  // No `/v1/workspace/tree` on the backend: the tree is walked lazily through
+  // `children` (that is what WorkspaceFileManager does, 12 call sites).
   children: (path) => request('GET', `/v1/workspace/children?path=${encodeURIComponent(path)}`),
   search:   (path, query, nameFilter = '') => {
     const params = new URLSearchParams({ path, query })

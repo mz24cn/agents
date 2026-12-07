@@ -4,7 +4,7 @@
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { env, sessions, inferStream, subscribeSessionStream, isSessionStreamWatched, subscribeSessionEvents, __resetSessionEventsHubForTests, __resetSessionFramesHubForTests, __reconcileSessionFramesForTests,
-  __reconcileSessionEventsForTests, remoteEnv, remoteEnvHomeUrl, maskRemoteEnvUrl, isRemoteLogoImage, resolveRemoteEnvLogo, tools, build } from './api.js'
+  __reconcileSessionEventsForTests, remoteEnv, remoteEnvHomeUrl, maskRemoteEnvUrl, isRemoteLogoImage, resolveRemoteEnvLogo, build } from './api.js'
 
 // ---------------------------------------------------------------------------
 // Helper: create a mock fetch that returns the given data with the given status
@@ -59,16 +59,6 @@ describe('env.list', () => {
 // ---------------------------------------------------------------------------
 // subscribeSessionStream — reconnect and resume by SSE frame id
 // ---------------------------------------------------------------------------
-
-function sseResponse(chunks) {
-  const encoder = new TextEncoder()
-  return new Response(new ReadableStream({
-    start(controller) {
-      for (const chunk of chunks) controller.enqueue(encoder.encode(chunk))
-      controller.close()
-    },
-  }), { status: 200, headers: { 'Content-Type': 'text/event-stream' } })
-}
 
 async function flushPromises() {
   await Promise.resolve()
@@ -418,7 +408,7 @@ describe('inferStream (post-init handoff)', () => {
     }), { status: 200, headers: { 'Content-Type': 'text/event-stream' } })
 
     // The shared channel is unusable: its connection fails outright.
-    const fetchMock = vi.fn((url, opts = {}) => {
+    const fetchMock = vi.fn((url) => {
       if (url === '/v1/infer/stream') return Promise.resolve(postResponse)
       if (url.startsWith('/v1/sessions/frames')) {
         return Promise.resolve({ ok: false, status: 503, json: () => Promise.resolve({}) })
