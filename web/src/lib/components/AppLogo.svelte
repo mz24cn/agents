@@ -51,7 +51,7 @@
   
   // 生成 favicon URL
   let faviconUrl = $derived((() => {
-    if (!configValue || configValue.trim() === '') return '/favicon.svg'
+    if (!configValue || configValue.trim() === '') return '/logo.svg'
     
     // 如果是图片 URL，直接使用
     if (isImageUrl(configValue)) return configValue

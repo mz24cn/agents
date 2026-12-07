@@ -13,6 +13,7 @@
   import { isToolErrorContent } from '../../lib/tool-result.js'
   import { parseFileRefParts, restoreFileRefTags } from '../../lib/file-ref.js'
   import { compressionEntriesOf } from '../../lib/compression-status.js'
+  import { formatOutputSpeed } from '../../lib/message-metrics.js'
 
   let { msg, agentList = [], onRevoke, collapseButton = null, onCollapse, hasFileChanges = false, onToggleFileDiff, fileDiffData = null, fileDiffVisible = false, compact = false, replyDetailed = null, onToggleReplyMode, toolResultsById = {}, scrollTargetIndex = null, showRetry = false, onRetry, retryDisabled = false, onFork, forkDisabled = false, forkBusy = false } = $props()
 
@@ -79,17 +80,6 @@
   const matchedAgent = $derived((msg.agent_id || msg.assistant_id) ? agentList.find(a => a.agent_id === (msg.agent_id || msg.assistant_id)) : null)
   const agentNickname = $derived(matchedAgent?.nickname)
   const displayName = $derived(agentNickname || msg.name || t('roleAssistant'))
-
- // 推理输出速度：输出 token 数 / 耗时，按 tok/s 显示；时间缺失或非法时显示 N/A
-  function formatOutputSpeed(tokens, startAt, endAt) {
-    if (tokens == null || !Number.isFinite(tokens)) return 'N/A'
-    if (!startAt || !endAt) return 'N/A'
-    const startMs = new Date(startAt).getTime()
-    const endMs = new Date(endAt).getTime()
-    if (Number.isNaN(startMs) || Number.isNaN(endMs) || endMs <= startMs) return 'N/A'
-    const seconds = (endMs - startMs) / 1000
-    return `${(tokens / seconds).toFixed(1)} tok/s`
-  }
 
   function buildStatTooltip(s) {
     const fmtTokens = (n) => n >= 10000 ? `${(n / 1000).toFixed(1)}k` : `${n}`
@@ -263,6 +253,7 @@
         {#if toolResultRender.html}
           <div class="code-block tool-result-code">
             {#if toolResultRender.lang}<span class="code-lang">{toolResultRender.lang.toUpperCase()}</span>{/if}
+            <!-- eslint-disable-next-line svelte/no-at-html-tags --><!-- 已核实消毒/构造：输入 = highlight(content, lang)：lib/highlight.js 对每段文本先 escapeHtml 再包 <span>，不产出原始 HTML -->
             <pre><code class="language-{toolResultRender.lang}">{@html toolResultRender.html}</code></pre>
           </div>
         {:else}
@@ -429,11 +420,13 @@
           {#if toolResultExpanded}
             <div class="code-block tool-result-code">
               {#if toolResultRender.lang}<span class="code-lang">{toolResultRender.lang.toUpperCase()}</span>{/if}
+              <!-- eslint-disable-next-line svelte/no-at-html-tags --><!-- 已核实消毒/构造：输入 = highlight(content, lang)：lib/highlight.js 对每段文本先 escapeHtml 再包 <span>，不产出原始 HTML -->
               <pre><code class="language-{toolResultRender.lang}">{@html toolResultRender.html}</code></pre>
             </div>
           {:else}
             <div class="code-block tool-result-code">
               {#if toolResultRender.lang}<span class="code-lang">{toolResultRender.lang.toUpperCase()}</span>{/if}
+              <!-- eslint-disable-next-line svelte/no-at-html-tags --><!-- 已核实消毒/构造：输入 = highlight(...)，同上（先 escapeHtml 再上色） -->
               <pre class="preview"><code class="language-{toolResultRender.lang}">{@html toolResultPreviewHtml}</code></pre>
             </div>
           {/if}
@@ -930,5 +923,32 @@
   @keyframes talk-to-pulse {
     0%, 100% { opacity: 1; }
     50% { opacity: 0.5; }
+  }
+
+  /* ===== 移动端断点（<1024px，与 Layout / app.css 的 max-width: 1023px 同一档）=====
+     max-width: 85% 是宽屏的阅读呼吸感，到了窄屏它只把同一段正文切成更多行。这里让
+     消息框本身拉满整行；列表那侧的 16px 内边距由 MessageList 的同名断点清零，两者合
+     起来才是“贴边铺满”。卡片贴住视口边缘后，左右边框和圆角一并去掉，只留上下分隔线
+     —— 否则屏幕两侧会多出两条竖线、四角各缺一块。 */
+  @media (max-width: 1023px) {
+    .message {
+      width: 100%;
+      max-width: 100%;
+      border-radius: 0;
+    }
+    /* .message.tool 的基线是 width: 85%（不是 max-width），必须同样点名覆盖 */
+    .message.tool {
+      width: 100%;
+    }
+    .message.system {
+      max-width: 100%;
+    }
+    .message.assistant,
+    .message.tool {
+      border-left: none;
+      border-right: none;
+    }
+    /* 紧凑模式的卡片由 MessageList 的 .agent-block.compact 负责拉满，这里它本身是
+       display: contents，不产生盒子，无需跟随。 */
   }
 </style>

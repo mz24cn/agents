@@ -11,6 +11,7 @@
   import { isToolErrorContent } from '../../lib/tool-result.js'
   import { buildTurnAgentGrouping } from '../../lib/message-groups.js'
   import { computeHistoryFold, HISTORY_FOLD_REVEAL_TURNS, scanTurns, snapshotBoundaryStart, turnContaining, turnsInSnapshot } from '../../lib/message-history-fold.js'
+  import { formatOutputSpeed } from '../../lib/message-metrics.js'
   import { canForkMessage, lastForkableIndex } from '../../lib/session-fork.js'
   import { currentSession, messageScrollRequest } from '../../lib/session-state.svelte.js'
 
@@ -32,9 +33,14 @@
   // 获取 appLogoStore
   const appLogoStore = getContext('appLogoStore')
   let logoConfig = $state('')
+  // 订阅必须成对清理：MessageList 按 sessionId 重建（换会话就是一个新实例），以前
+  // 这里 subscribe 完没人 unsubscribe，每切一次会话就往应用级 store 上多挂一个
+  // 订阅者（审计 FE-02），切得越多、logo 变更时要跑的回调越多，且旧实例的
+  // logoConfig 永远收不到释放。
+  let unsubscribeAppLogo = null
   
   if (appLogoStore) {
-    appLogoStore.subscribe(value => {
+    unsubscribeAppLogo = appLogoStore.subscribe(value => {
       logoConfig = value
     })
   }
@@ -133,6 +139,10 @@
 
   onDestroy(() => {
     if (scrollCorrectionTimer) clearTimeout(scrollCorrectionTimer)
+    if (unsubscribeAppLogo) {
+      unsubscribeAppLogo()
+      unsubscribeAppLogo = null
+    }
   })
 
   // 轮次边界（每条 user 消息连同其后的 assistant/tool 为一轮）。这一步很便宜，
@@ -281,17 +291,6 @@
       }
     }
     return { outputStartedAt, loopCompletedAt }
-  }
-
- // 推理输出速度：输出 token 数 / 耗时，按 tok/s 显示；时间缺失或非法时显示 N/A
-  function formatOutputSpeed(tokens, startAt, endAt) {
-    if (tokens == null || !Number.isFinite(tokens)) return 'N/A'
-    if (!startAt || !endAt) return 'N/A'
-    const startMs = new Date(startAt).getTime()
-    const endMs = new Date(endAt).getTime()
-    if (Number.isNaN(startMs) || Number.isNaN(endMs) || endMs <= startMs) return 'N/A'
-    const seconds = (endMs - startMs) / 1000
-    return `${(tokens / seconds).toFixed(1)} tok/s`
   }
 
   // 紧凑模式的统计标签来自末次 assistant 推理；速度也必须使用同一次
@@ -605,9 +604,6 @@
     align-items: center;
     justify-content: center;
   }
-  .empty-custom-logo {
-    flex-shrink: 0;
-  }
   .default-logo {
     width: auto;
     height: 64px;
@@ -766,5 +762,24 @@
     display: block;
     min-width: 0;
     line-height: 1.6;
+  }
+
+  /* ===== 移动端断点（<1024px，与 Layout / app.css 的 max-width: 1023px 同一档；PC
+     上把窗口缩到该宽度以下同样走这里，这是预期的）=====
+     窄屏里可读字数就是全部：卡片自身已经被 MessageBubble 拉到整行，这里再把列表的
+     左右内边距清零 —— 那 32px 在手机上不是“留白”，是少掉的一整段正文。上下方向仍
+     保留呼吸感，横向则让消息框贴着视口边缘贯通。 */
+  @media (max-width: 1023px) {
+    .message-list {
+      padding: 12px 0;
+    }
+    /* 紧凑模式整轮卡片是这一轮回答的“外框”，宽度跟随列表；贴边后去掉左右边框和圆角，
+       否则视口边缘会出现两条多余的竖线。 */
+    .agent-block.compact {
+      width: 100%;
+      border-radius: 0;
+      border-left: none;
+      border-right: none;
+    }
   }
 </style>
