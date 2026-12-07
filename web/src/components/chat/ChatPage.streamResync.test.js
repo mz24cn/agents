@@ -57,7 +57,10 @@ describe('ChatPage stream-view resync', () => {
   it('says something to the user instead of silently rewriting the screen', () => {
     const fn = source.match(/async function resyncStreamView\([\s\S]*?\n {2}\}/)
     expect(fn[0]).toMatch(/t\('streamViewResync'\)/)
-    const i18n = readFileSync(join(__dirname, '..', '..', 'lib', 'i18n.svelte.js'), 'utf8')
+    // 字典按语言拆文件（FE P2 / FE-14）：文案在 i18n-zh.js 与 i18n-en.js 里
+    const libDir = join(__dirname, '..', '..', 'lib')
+    const i18n = readFileSync(join(libDir, 'i18n-zh.js'), 'utf8') +
+      readFileSync(join(libDir, 'i18n-en.js'), 'utf8')
     expect(i18n).toMatch(/streamViewResync:\s*'[^']+'/)
   })
 })
