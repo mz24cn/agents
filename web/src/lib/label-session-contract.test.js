@@ -89,12 +89,18 @@ describe('ChatPage：标签来源随创建会话的请求持久化', () => {
 })
 
 describe('Sidebar + i18n：标签右键三项与措辞', () => {
-  const sidebar = read('components', 'Sidebar.svelte')
-  const i18n = read('lib', 'i18n.svelte.js')
+  // 组件化拆分（FE P1-6）之后，节点右键菜单的标记从 Sidebar.svelte 迁到
+  // NodeContextMenu.svelte；字典也从 i18n.svelte.js 拆到 i18n-zh.js / i18n-en.js。
+  // 这里把「同一处实现」的两半合成一个文本视角来守契约。
+  const sidebar = read('components', 'Sidebar.svelte') + '\n' +
+                  read('components', 'NodeContextMenu.svelte')
+  const i18n = read('lib', 'i18n-zh.js') + '\n' + read('lib', 'i18n-en.js')
 
   it('标签菜单含"重命名标签"，并调用 sessions.renameLabel', () => {
-    expect(sidebar).toMatch(/\{t\('labelSummarize'\)\}/)
-    expect(sidebar).toMatch(/\{t\('labelNewSession'\)\}/)
+    // 组件化后菜单条目是 `{ key, emoji, label: t('…'), onrun }` 清单（外壳在 NodeContextMenu），
+    // 所以文案断言匹配 t('…') 调用本身而不是 `{t('…')}` 的 markup 形状。
+    expect(sidebar).toMatch(/\bt\('labelSummarize'\)/)
+    expect(sidebar).toMatch(/\bt\('labelNewSession'\)/)
     expect(sidebar).toMatch(/\{t\('labelRename'\)\}/)
     expect(sidebar).toMatch(/await sessions\.renameLabel\(from, to\)/)
     // 改名后旧标签节点必须从分类树上消失
@@ -111,12 +117,13 @@ describe('Sidebar + i18n：标签右键三项与措辞', () => {
 
   it('工作区目录菜单与标签菜单共享措辞、图标与状态行（不是另做一套）', () => {
     // 菜单块里的两项用的就是标签那两条 i18n key + 同样两个图标字符
-    expect(sidebar).toMatch(/\{#if workspaceMenu\}[\s\S]{0,500}\{t\('labelSummarize'\)\}[\s\S]{0,200}\{t\('labelNewSession'\)\}/)
-    const emoji = sidebar.match(/class="menu-emoji">🧩</g) || []
+    expect(sidebar).toMatch(/\{#if workspaceMenu\}[\s\S]{0,300}label: t\('labelSummarize'\)[\s\S]{0,200}label: t\('labelNewSession'\)/)
+    const emoji = sidebar.match(/emoji: '🧩'/g) || []
     expect(emoji.length, '标签菜单与工作区菜单都用 🧩 这个图标').toBeGreaterThanOrEqual(2)
-    const spark = sidebar.match(/class="menu-emoji">✨</g) || []
+    const spark = sidebar.match(/emoji: '✨'/g) || []
     expect(spark.length, '标签菜单与工作区菜单都用 ✨ 这个图标').toBeGreaterThanOrEqual(2)
     // 聚合接口只为菜单动作本身服务：取文档 / 触发摘要，都按节点复合键
+    expect(read('components', 'NodeContextMenu.svelte')).toMatch(/<span class="menu-emoji">\{item\.emoji\}<\/span>/)
     expect(sidebar).toMatch(/sessions\.summarizeWorkspace\(m\.key\)/)
     expect(sidebar).toMatch(/sessions\.workspaceDoc\(m\.key\)/)
     // 环境失效要显式报错，不能静默按本地跑

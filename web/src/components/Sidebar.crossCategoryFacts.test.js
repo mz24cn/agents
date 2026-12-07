@@ -141,10 +141,6 @@ function openMenuForRow(sessionId) {
   row.querySelector('.session-menu-btn').click()
 }
 
-function menuItemByText(text) {
-  return [...document.querySelectorAll('.session-dropdown-item')].find(b => b.textContent.includes(text))
-}
-
 function setInput(input, value) {
   const setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(input), 'value').set
   setter.call(input, value)

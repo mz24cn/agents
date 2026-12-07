@@ -6,6 +6,8 @@
   import { sessionRestore, sessionDownload, newSessionCreated, sessionDeleted, sessionForked, currentSession, newSessionRequest, terminalOpen, openSessionLogDir, messageScrollRequest, awaitingUserAnswer, labelSessionRequest, workspaceSessionRequest } from '../lib/session-state.svelte.js'
   import { sidebarWidth, setSidebarWidth, toggleSidebarCollapsed, collapseSidebar, SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH } from '../lib/sidebar-width.svelte.js'
   import SessionCategoryNode from './SessionCategoryNode.svelte'
+  import NodeContextMenu from './NodeContextMenu.svelte'
+  import SidebarDialog from './SidebarDialog.svelte'
   import { locateTerminalEnvNode } from '$lib/terminalChain.js'
   import { parseLabels } from '$lib/labels.js'
   import { SESSION_FLAGS, sessionFlagLabel, sameFlag } from '$lib/session-flags.js'
@@ -940,27 +942,7 @@
     menuPos = { ...menuAnchor }
     resetMenuPlacement()
     void clampMenuIntoView()
-    if (menuOpenId !== sid) {
-      userMessageMenuOpen = false
-      userMessageMenuLoading = false
-      userMessageMenuError = ''
-      menuUserMessages = []
-      menuSessionData = null
-      executionAnalysisOpen = false
-      executionAnalysisLoading = false
-      executionAnalysisError = ''
-      executionAnalysisData = null
-      sessionDirectoryMenuOpen = false
-      sessionDirectoryMenuLoading = false
-      sessionDirectoryMenuError = ''
-      menuSessionDirectories = []
-      sessionFlagMenuOpen = false
-      sessionFlagMenuBusy = false
-      sessionFlagMenuError = ''
-      sessionLabelsMenuOpen = false
-      sessionLabelsMenuBusy = false
-      sessionLabelsMenuError = ''
-    }
+    if (menuOpenId !== sid) resetSessionSubMenuStates()
     menuOpenId = sid
   }
 
@@ -969,9 +951,12 @@
     openMenuAt(e, sid)
   }
 
-  function closeMenu() {
-    menuOpenId = null
-    closeTerminalMenu()
+  /**
+   * 会话浮层菜单的 6 组子状态（用户消息 / 执行分析 / 会话目录 / 标记 / 标签）。
+   * 审计 §8 点名的 `:944-956` ↔ `:975-987` 重复块就是这段。
+   * 语义差别留在调用点：openMenuAt 只在「切到另一个会话」时重置，closeMenu 无条件重置。
+   */
+  function resetSessionSubMenuStates() {
     userMessageMenuOpen = false
     userMessageMenuLoading = false
     userMessageMenuError = ''
@@ -985,17 +970,23 @@
     sessionDirectoryMenuLoading = false
     sessionDirectoryMenuError = ''
     menuSessionDirectories = []
-    sessionTerminalMenuOpen = false
-    sessionTerminalLoading = false
-    sessionTerminalError = ''
-    sessionTerminalTarget = null
-    sessionTerminalCollapsed = new Set()
     sessionFlagMenuOpen = false
     sessionFlagMenuBusy = false
     sessionFlagMenuError = ''
     sessionLabelsMenuOpen = false
     sessionLabelsMenuBusy = false
     sessionLabelsMenuError = ''
+  }
+
+  function closeMenu() {
+    menuOpenId = null
+    closeTerminalMenu()
+    resetSessionSubMenuStates()
+    sessionTerminalMenuOpen = false
+    sessionTerminalLoading = false
+    sessionTerminalError = ''
+    sessionTerminalTarget = null
+    sessionTerminalCollapsed = new Set()
     hoverBtnId = null
     hoverMenuId = null
     if (closeTimer) {
@@ -1893,7 +1884,7 @@
     closeMenu()
     try {
       const data = await sessions.logDir(sessionId)
-      if (!data?.path) throw new Error(t('openSessionLogDirFailed') || 'Failed to resolve log directory')
+      if (!data?.path) throw new Error(t('openSessionLogDirFailed'))
       openSessionLogDir.path = data.path
       // 子端 file journal 软链接（父端探测结果）：无 journal / 本地会话时为 null
       openSessionLogDir.remoteJournal = data.remote_journal || null
@@ -1920,7 +1911,7 @@
     }, 500)
   }
 
-  function handleRowTouchMove(e) {
+  function handleRowTouchMove() {
     if (longPressTimer) {
       clearTimeout(longPressTimer)
       longPressTimer = null
@@ -2252,7 +2243,7 @@
     setTimeout(() => { isDragging = false }, 0)
   }
 
-  function handleToggleClick(e) {
+  function handleToggleClick() {
     // 如果刚刚发生了拖动，不触发收缩切换
     if (isDragging) return
     toggleSidebarCollapsed()
@@ -2427,72 +2418,57 @@
 <!-- 点击空白处关闭菜单 -->
 <svelte:window onclick={() => { closeMenu(); closeLabelMenu(); closeWorkspaceMenu() }} onresize={handleViewportResize} />
 
-<!-- 终端节点右键菜单：新建子终端 / 删除（级联）。fixed 渲染在 sidebar 外避免裁剪。 -->
+<!-- 终端节点右键菜单：新建子终端 / 删除（级联）。fixed 渲染在 sidebar 外避免裁剪。
+     外壳（fixed 容器 + role=menu + 条目按钮 + menu-emoji 图标 + danger 变体）在
+     NodeContextMenu.svelte，三个节点菜单共用同一外壳；这里只留各自的条目清单。 -->
 {#if terminalMenu}
-  <div
-    class="terminal-node-menu"
-    role="menu"
-    style="left:{terminalMenu.x}px; top:{terminalMenu.y}px;"
-    onclick={(e) => e.stopPropagation()}
-  >
-    <button class="terminal-node-menu-item" role="menuitem" onclick={openTerminalLayerDialog}>
-      <span class="menu-emoji">🖥️</span>{t('terminalLayerNew')}
-    </button>
-    {#if terminalMenu.uid}
-      <button class="terminal-node-menu-item" role="menuitem" onclick={openTerminalLayerEditDialog}>
-        <span class="menu-emoji">✏️</span>{t('terminalLayerEdit')}
-      </button>
-      <button class="terminal-node-menu-item danger" role="menuitem" onclick={deleteTerminalLayerFromMenu}>
-        <span class="menu-emoji">🗑️</span>{t('terminalLayerDelete')}
-      </button>
-    {/if}
-  </div>
+  <NodeContextMenu
+    x={terminalMenu.x}
+    y={terminalMenu.y}
+    items={[
+      { key: 'new', emoji: '🖥️', label: t('terminalLayerNew'), onrun: openTerminalLayerDialog },
+      ...(terminalMenu.uid ? [
+        { key: 'edit', emoji: '✏️', label: t('terminalLayerEdit'), onrun: openTerminalLayerEditDialog },
+        { key: 'delete', emoji: '🗑️', label: t('terminalLayerDelete'), danger: true, onrun: deleteTerminalLayerFromMenu },
+      ] : []),
+    ]}
+  />
 {/if}
 
-<!-- 标签节点右键菜单：生成概要和记忆 / 生成新会话 -->
+<!-- 标签节点右键菜单：生成概要和记忆 / 生成新会话 / 重命名（菜单项就叫「重命名」是用户要求，
+     对话框里才说明是「重命名标签」） -->
 {#if labelMenu}
-  <div
-    class="terminal-node-menu"
-    role="menu"
-    style="left:{labelMenu.x}px; top:{labelMenu.y}px;"
-    onclick={(e) => e.stopPropagation()}
-  >
-    <button class="terminal-node-menu-item" role="menuitem" onclick={runLabelSummarize}>
-      <span class="menu-emoji">🧩</span>{t('labelSummarize')}
-    </button>
-    <button class="terminal-node-menu-item" role="menuitem" onclick={runLabelNewSession}>
-      <span class="menu-emoji">✨</span>{t('labelNewSession')}
-    </button>
-    <!-- 菜单项就叫「重命名」（用户要求），对话框里才说明是「重命名标签」 -->
-    <button class="terminal-node-menu-item" role="menuitem" onclick={openLabelRenameDialog}>
-      <span class="menu-emoji">✏️</span>{t('rename')}
-    </button>
-  </div>
+  <NodeContextMenu
+    x={labelMenu.x}
+    y={labelMenu.y}
+    items={[
+      { key: 'summarize', emoji: '🧩', label: t('labelSummarize'), onrun: runLabelSummarize },
+      { key: 'new-session', emoji: '✨', label: t('labelNewSession'), onrun: runLabelNewSession },
+      { key: 'rename', emoji: '✏️', label: t('rename'), onrun: openLabelRenameDialog },
+    ]}
+  />
 {/if}
 
 <!-- 工作区目录节点右键菜单：与标签节点同一套聚合动作（图标/文案/样式共享） -->
 {#if workspaceMenu}
-  <div
-    class="terminal-node-menu"
-    role="menu"
-    style="left:{workspaceMenu.x}px; top:{workspaceMenu.y}px;"
-    onclick={(e) => e.stopPropagation()}
-  >
-    <button class="terminal-node-menu-item" role="menuitem" onclick={runWorkspaceSummarize}>
-      <span class="menu-emoji">🧩</span>{t('labelSummarize')}
-    </button>
-    <button class="terminal-node-menu-item" role="menuitem" onclick={runWorkspaceNewSession}>
-      <span class="menu-emoji">✨</span>{t('labelNewSession')}
-    </button>
-  </div>
+  <NodeContextMenu
+    x={workspaceMenu.x}
+    y={workspaceMenu.y}
+    items={[
+      { key: 'summarize', emoji: '🧩', label: t('labelSummarize'), onrun: runWorkspaceSummarize },
+      { key: 'new-session', emoji: '✨', label: t('labelNewSession'), onrun: runWorkspaceNewSession },
+    ]}
+  />
 {/if}
 
-<!-- 标签重命名对话框：改名传播到携带该标签的全部会话；聚合文档只在成员集合没变时
-     搬迁，并入已有标签时旧标签与目标标签两边一起作废（下次发起会话自动重算） -->
 {#if labelRenameDialog}
-  <div class="terminal-layer-backdrop" onclick={closeLabelRenameDialog}>
-    <div class="terminal-layer-dialog" role="dialog" aria-modal="true" onclick={(e) => e.stopPropagation()}>
-      <div class="terminal-layer-title">{t('labelRenameTitle', { label: labelRenameDialog.from })}</div>
+  <SidebarDialog
+    title={t('labelRenameTitle', { label: labelRenameDialog.from })}
+    busy={labelRenameDialog.busy}
+    error={labelRenameDialog.error}
+    onClose={closeLabelRenameDialog}
+    onSubmit={submitLabelRename}
+  >
       <label class="terminal-layer-field">
         <span>{t('labelRename')}</span>
         <input
@@ -2504,26 +2480,19 @@
         />
       </label>
       <div class="terminal-layer-hint">{t('labelRenameHint')}</div>
-      {#if labelRenameDialog.error}
-        <div class="terminal-layer-error">{labelRenameDialog.error}</div>
-      {/if}
-      <div class="terminal-layer-actions">
-        <button class="terminal-layer-btn" onclick={closeLabelRenameDialog} disabled={labelRenameDialog.busy}>{t('cancel')}</button>
-        <button class="terminal-layer-btn primary" onclick={submitLabelRename} disabled={labelRenameDialog.busy}>{t('confirm')}</button>
-      </div>
-    </div>
-  </div>
+  </SidebarDialog>
 {/if}
 
-<!-- 新建子终端对话框：记录进入指令（ssh/docker exec/wsl/psql…），名称可留空自动派生 -->
 {#if terminalLayerDialog}
-  <div class="terminal-layer-backdrop" onclick={closeTerminalLayerDialog}>
-    <div class="terminal-layer-dialog" role="dialog" aria-modal="true" onclick={(e) => e.stopPropagation()}>
-      <div class="terminal-layer-title">
-        {terminalLayerDialog.mode === 'edit'
-          ? `${t('terminalLayerEdit')} — ${terminalLayerDialog.name || terminalLayerDialog.command}`
-          : `${t('terminalLayerNew')}${terminalLayerDialog.parentName ? ` — ${terminalLayerDialog.parentName}` : ''}`}
-      </div>
+  <SidebarDialog
+    title={terminalLayerDialog.mode === 'edit'
+      ? `${t('terminalLayerEdit')} — ${terminalLayerDialog.name || terminalLayerDialog.command}`
+      : `${t('terminalLayerNew')}${terminalLayerDialog.parentName ? ` — ${terminalLayerDialog.parentName}` : ''}`}
+    busy={terminalLayerDialog.busy}
+    error={terminalLayerDialog.error}
+    onClose={closeTerminalLayerDialog}
+    onSubmit={submitTerminalLayer}
+  >
       <label class="terminal-layer-field">
         <span>{t('terminalLayerCommandLabel')}</span>
         <input
@@ -2544,23 +2513,19 @@
           onkeydown={(e) => { if (e.key === 'Enter') submitTerminalLayer(); if (e.key === 'Escape') closeTerminalLayerDialog() }}
         />
       </label>
-      {#if terminalLayerDialog.error}
-        <div class="terminal-layer-error">{terminalLayerDialog.error}</div>
-      {/if}
-      <div class="terminal-layer-actions">
-        <button class="terminal-layer-btn" onclick={closeTerminalLayerDialog} disabled={terminalLayerDialog.busy}>{t('cancel')}</button>
-        <button class="terminal-layer-btn primary" onclick={submitTerminalLayer} disabled={terminalLayerDialog.busy}>{t('confirm')}</button>
-      </div>
-    </div>
-  </div>
+  </SidebarDialog>
 {/if}
 
 <!-- 浮层菜单：fixed 定位，渲染在 sidebar 之外确保不被裁剪 -->
 {#if menuOpenId !== null}
+  <!-- 同右键菜单：role=menu 要能被程序聚焦（tabindex=-1），容器上的 click 只是
+       「别把点击漏给 window 的 closeMenu」，键盘用户走菜单项里的 <button>。 -->
+  <!-- svelte-ignore a11y_click_events_have_key_events -->
   <div
     class="session-dropdown"
     class:constrained={menuConstrained}
     role="menu"
+    tabindex="-1"
     bind:this={menuElement}
     style="left:{menuPos.x}px; top:{menuPos.y}px;"
     onclick={(e) => e.stopPropagation()}
@@ -2929,11 +2894,14 @@
 
 <!-- 标题设定/生成对话框 -->
 {#if titleDialogOpen}
-  <!-- svelte-ignore a11y_no_static_element_interactions -->
-  <div class="title-dialog-overlay" onclick={(e) => { e.stopPropagation(); closeTitleDialog() }}>
-    <!-- svelte-ignore a11y_no_static_element_interactions -->
-    <div class="title-dialog" role="dialog" aria-modal="true" onclick={(e) => e.stopPropagation()}>
-      <h3 class="title-dialog-title">🔔 {t('generateTitle')}</h3>
+  <!-- 遮罩是「点外面关掉」的命中区 → presentation；面板是真 dialog：
+       补 tabindex（可被程序聚焦）与 aria-labelledby（读屏报出标题）。两处 click 都只是
+       防冒泡守卫，没有对应键盘动作（键盘走取消/确认按钮、输入框里的 Escape），只豁免这一条。 -->
+  <!-- svelte-ignore a11y_click_events_have_key_events -->
+  <div class="title-dialog-overlay" role="presentation" onclick={(e) => { e.stopPropagation(); closeTitleDialog() }}>
+    <!-- svelte-ignore a11y_click_events_have_key_events -->
+    <div class="title-dialog" role="dialog" aria-modal="true" tabindex="-1" aria-labelledby="title-dialog-title" onclick={(e) => e.stopPropagation()}>
+      <h3 id="title-dialog-title" class="title-dialog-title">🔔 {t('generateTitle')}</h3>
       <p class="title-dialog-hint">{t('titleDialogHint')}</p>
       <input
         class="title-dialog-input"
@@ -2963,11 +2931,14 @@
 <!-- 标签设定对话框：只有输入框 + 保存/取消。候选标签在「设置标签」项末尾 ···
      的悬停面板里点选即追加；这里保存 = 整组替换，删除标签只能改输入框后保存。 -->
 {#if labelsDialogOpen}
-  <!-- svelte-ignore a11y_no_static_element_interactions -->
-  <div class="title-dialog-overlay" onclick={(e) => { e.stopPropagation(); closeLabelsDialog() }}>
-    <!-- svelte-ignore a11y_no_static_element_interactions -->
-    <div class="title-dialog" role="dialog" aria-modal="true" onclick={(e) => e.stopPropagation()}>
-      <h3 class="title-dialog-title">🏷️ {t('sessionSetLabels')}</h3>
+  <!-- 遮罩是「点外面关掉」的命中区 → presentation；面板是真 dialog：
+       补 tabindex（可被程序聚焦）与 aria-labelledby（读屏报出标题）。两处 click 都只是
+       防冒泡守卫，没有对应键盘动作（键盘走取消/确认按钮、输入框里的 Escape），只豁免这一条。 -->
+  <!-- svelte-ignore a11y_click_events_have_key_events -->
+  <div class="title-dialog-overlay" role="presentation" onclick={(e) => { e.stopPropagation(); closeLabelsDialog() }}>
+    <!-- svelte-ignore a11y_click_events_have_key_events -->
+    <div class="title-dialog" role="dialog" aria-modal="true" tabindex="-1" aria-labelledby="labels-dialog-title" onclick={(e) => e.stopPropagation()}>
+      <h3 id="labels-dialog-title" class="title-dialog-title">🏷️ {t('sessionSetLabels')}</h3>
       <p class="title-dialog-hint">{t('titleDialogLabelsHint')}</p>
       <input
         class="title-dialog-input"
@@ -3130,8 +3101,11 @@
           <div class="session-empty">{t('noSessions')}</div>
         {:else}
           {#each sessionList as entry (entry.session_id)}
+            <!-- 行容器只负责移动端长按（呼出菜单），键盘可达的是里面那枚
+                 <button class="session-item">，所以这里明确标成 presentation。 -->
             <div
               class="session-row"
+              role="presentation"
               data-session-id={entry.session_id}
               ontouchstart={(e) => handleRowTouchStart(e, entry.session_id)}
               ontouchmove={handleRowTouchMove}
@@ -3886,57 +3860,7 @@
     color: #fff;
   }
 
-  /* 终端节点右键菜单与新建子终端对话框 */
-  .terminal-node-menu {
-    position: fixed;
-    z-index: 1200;
-    min-width: 160px;
-    background: var(--bg);
-    border: 1px solid var(--border);
-    border-radius: 8px;
-    box-shadow: 0 6px 24px rgba(0, 0, 0, 0.25);
-    padding: 4px;
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-  }
-  .terminal-node-menu-item {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    padding: 7px 10px;
-    border: none;
-    background: transparent;
-    color: var(--text-secondary);
-    border-radius: 6px;
-    font-size: 0.82rem;
-    text-align: left;
-    cursor: pointer;
-  }
-  .terminal-node-menu-item:hover { background: var(--border); color: var(--text); }
-  .terminal-node-menu-item.danger { color: #c0392b; }
-  .terminal-node-menu-item.danger:hover { background: rgba(192, 57, 43, 0.12); }
-  .terminal-layer-backdrop {
-    position: fixed;
-    inset: 0;
-    z-index: 1300;
-    background: rgba(0, 0, 0, 0.4);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-  }
-  .terminal-layer-dialog {
-    width: min(460px, calc(100vw - 40px));
-    background: var(--bg);
-    border: 1px solid var(--border);
-    border-radius: 10px;
-    padding: 16px;
-    display: flex;
-    flex-direction: column;
-    gap: 12px;
-    box-shadow: 0 12px 40px rgba(0, 0, 0, 0.35);
-  }
-  .terminal-layer-title { font-weight: 600; color: var(--text); font-size: 0.95rem; }
+  /* 节点对话框里由 Sidebar 传入的字段与说明（外壳与按钮样式在 SidebarDialog.svelte） */
   .terminal-layer-field { display: flex; flex-direction: column; gap: 4px; font-size: 0.8rem; color: var(--text-secondary); }
   .terminal-layer-field input {
     padding: 8px 10px;
@@ -3947,19 +3871,6 @@
     font-family: 'courier-new', courier, monospace;
     font-size: 0.85rem;
   }
-  .terminal-layer-error { color: #c0392b; font-size: 0.8rem; }
   /* 对话框里的辅助说明（标签重命名等）：次要文字，不参与提交 */
   .terminal-layer-hint { color: var(--text-secondary); font-size: 0.75rem; line-height: 1.45; }
-  .terminal-layer-actions { display: flex; justify-content: flex-end; gap: 8px; }
-  .terminal-layer-btn {
-    padding: 7px 14px;
-    border: 1px solid var(--border);
-    border-radius: 6px;
-    background: transparent;
-    color: var(--text-secondary);
-    font-size: 0.82rem;
-    cursor: pointer;
-  }
-  .terminal-layer-btn.primary { background: var(--primary); border-color: var(--primary); color: #fff; }
-  .terminal-layer-btn:disabled { opacity: 0.6; cursor: default; }
 </style>
