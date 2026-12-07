@@ -12,11 +12,15 @@ import json
 import logging
 import os
 import re
-import tempfile
 from collections import Counter
 from typing import Callable, Optional
 
-from runtime.common import parse_search_query, search_files
+from runtime.common import (
+    atomic_write_tree_json,
+    fill_tree_node_counts,
+    parse_search_query,
+    search_files,
+)
 
 logger = logging.getLogger("runtime.session_manager")
 
@@ -183,6 +187,21 @@ class SessionManager:
     def _category_tree_path(self) -> str:
         return os.path.join(self._chats_dir, "tree.json")
 
+    def _write_category_tree(self, data: dict, where: str) -> bool:
+        """Rewrite tree.json atomically, reporting failure as ``False``.
+
+        ``where`` names the calling operation, so the warning still says which
+        operation could not write the tree -- as it did when each call site
+        carried its own write block.  Only ``OSError`` is swallowed here: an
+        unserialisable document still raises, exactly as before.
+        """
+        try:
+            atomic_write_tree_json(self._category_tree_path, data)
+        except OSError as exc:
+            logger.warning("%s: 写入 tree.json 失败: %s", where, exc)
+            return False
+        return True
+
     def get_category_tree(self) -> dict:
         """Return the experimental session category tree stored beside index.json."""
         try:
@@ -202,16 +221,7 @@ class SessionManager:
         """原子写回整个 tree.json 文档（终端层增删等就地编辑使用）。"""
         if not isinstance(data, dict) or not isinstance(data.get("tree"), list):
             return False
-        try:
-            fd, tmp = tempfile.mkstemp(prefix=".tree.", suffix=".tmp", dir=self._chats_dir)
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                json.dump(data, fh, ensure_ascii=False, indent=2)
-                fh.write("\n")
-            os.replace(tmp, self._category_tree_path)
-        except OSError as exc:
-            logger.warning("save_category_tree: 写入 tree.json 失败: %s", exc)
-            return False
-        return True
+        return self._write_category_tree(data, "save_category_tree")
 
     def list_sessions_by_category(self, category: str) -> list[dict]:
         """Return indexed sessions attached to a terminal category path.
@@ -265,10 +275,6 @@ class SessionManager:
             reverse=True,
         )
         return sessions
-
-    def category_tree_path(self) -> str:
-        """Return the absolute tree.json path for diagnostics and tooling."""
-        return self._category_tree_path
 
     @property
     def chats_dir(self) -> str:
@@ -422,16 +428,7 @@ class SessionManager:
 
         self._fill_and_stats(data)
 
-        try:
-            fd, tmp = tempfile.mkstemp(prefix=".tree.", suffix=".tmp", dir=self._chats_dir)
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                json.dump(data, fh, ensure_ascii=False, indent=2)
-                fh.write("\n")
-            os.replace(tmp, self._category_tree_path)
-        except OSError as exc:
-            logger.warning("attach_session_to_category: 写入 tree.json 失败: %s", exc)
-            return False
-        return True
+        return self._write_category_tree(data, "attach_session_to_category")
 
     # ------------------------------------------------------------------
     # 事实根（工作区目录 / 会话历史月份）的增量维护
@@ -439,22 +436,9 @@ class SessionManager:
 
     def _fill_and_stats(self, data: dict) -> None:
         """重算全部根 subtree 的 session_count，并刷新工作区/历史/成员统计块。"""
-        def fill(n: dict) -> set:
-            kids = n.get("children", [])
-            if any(isinstance(k, dict) for k in kids):
-                found: set = set()
-                for k in kids:
-                    if isinstance(k, dict):
-                        found |= fill(k)
-                n["session_count"] = len(found)
-                return found
-            ids = {c for c in kids if isinstance(c, str)}
-            n["session_count"] = len(ids)
-            return ids
-
         roots = [r for r in data.get("tree") or [] if isinstance(r, dict)]
         for top in roots:
-            fill(top)
+            fill_tree_node_counts(top)
 
         for top in roots:
             kind = str(top.get("type") or "")
@@ -666,7 +650,6 @@ class SessionManager:
                 container = ws_root
 
             wkids = [c for c in container.get("children") or [] if isinstance(c, dict)]
-            want_name = workspace or UNKNOWN_WORKSPACE_NAME
             wnode = next(
                 (c for c in wkids
                  if _normalize_workspace(c.get("workspace") or "") == workspace
@@ -1282,25 +1265,12 @@ class SessionManager:
                 logger.warning("remove_session_from_tree: 删除 tree.json 失败: %s", exc)
             return True
 
-        def fill(n: dict) -> set:
-            kids = n.get("children", [])
-            if any(isinstance(k, dict) for k in kids):
-                found: set = set()
-                for k in kids:
-                    if isinstance(k, dict):
-                        found |= fill(k)
-                n["session_count"] = len(found)
-                return found
-            ids = {c for c in kids if isinstance(c, str)}
-            n["session_count"] = len(ids)
-            return ids
-
         # 删除后收缩维护：子树会话数不超过门槛的分类就地合并（主题根与
         # 工作区副本同一规则），避免留下深层链上挂着寥寥几个会话。
         self._collapse_category_copies(data)
 
         for top in kept_top:
-            fill(top)
+            fill_tree_node_counts(top)
 
         # 重算统计块（若存在），保持 tree.json 自洽
         if isinstance(data.get("stats"), dict):
@@ -1329,16 +1299,7 @@ class SessionManager:
             stats["multi_category_conversation_count"] = sum(v > 1 for v in membership.values())
             stats["max_categories_per_conversation"] = max(membership.values()) if membership else 0
 
-        try:
-            fd, tmp = tempfile.mkstemp(prefix=".tree.", suffix=".tmp", dir=self._chats_dir)
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                json.dump(data, fh, ensure_ascii=False, indent=2)
-                fh.write("\n")
-            os.replace(tmp, self._category_tree_path)
-        except OSError as exc:
-            logger.warning("remove_session_from_tree: 写入 tree.json 失败: %s", exc)
-            return False
-        return True
+        return self._write_category_tree(data, "remove_session_from_tree")
 
     # ------------------------------------------------------------------
     # index.json 读写
@@ -2008,11 +1969,6 @@ class SessionManager:
             reverse=True,
         )
         return entries
-
-    @staticmethod
-    def _parse_search_query(query: str):
-        """Parse a search query — delegates to :func:`runtime.common.parse_search_query`."""
-        return parse_search_query(query)
 
     def search_sessions(self, query: str) -> list[dict]:
         """全文搜索 chats_dir 下所有 conversation.json，并返回命中的父会话列表。

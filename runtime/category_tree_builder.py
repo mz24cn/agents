@@ -41,7 +41,6 @@ import math
 import os
 import re
 import sys
-import tempfile
 import threading
 import time
 import uuid
@@ -49,6 +48,8 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
+
+from runtime.common import atomic_write_tree_json, fill_tree_node_counts
 
 logger = logging.getLogger("runtime.category_tree_builder")
 
@@ -121,7 +122,6 @@ TYPE_CATEGORY = "category"
 TYPE_WORKSPACE = "workspace"
 TYPE_TERMINAL = "terminal"
 TYPE_ENVIRONMENT = "environment"
-TYPE_RECENT = "recent"  # v3–v6 遗留（旧 tree.json 兼容读取；v7 起不再构建）
 TYPE_HISTORY = "history"
 TYPE_MONTH = "month"
 # 标签根（labels）与标签末级节点（label）：v8 起 index.json labels 事实驱动。
@@ -141,10 +141,6 @@ def node_type(node) -> str:
     if not isinstance(node, dict):
         return TYPE_CATEGORY
     return str(node.get("type") or TYPE_CATEGORY)
-
-
-def is_category_node(node) -> bool:
-    return node_type(node) == TYPE_CATEGORY
 
 
 def normalize_environment(value) -> str:
@@ -360,7 +356,7 @@ def start_build(chats_dir: str, llm=None) -> bool:
             if doc is None:
                 _STATE["last_error"] = None  # 会话不足，跳过
                 return
-            _atomic_write_json(Path(chats_dir) / "tree.json", doc)
+            atomic_write_tree_json(Path(chats_dir) / "tree.json", doc)
             _STATE["last_error"] = None
             logger.info("category tree build finished: %s", json.dumps(doc["stats"], ensure_ascii=False))
         except Exception as exc:
@@ -1933,7 +1929,13 @@ def update_terminal_layer(doc: dict, env_id: str, uid: str,
 
 
 def terminal_layer_chain(doc: dict, env_id: str, uid: str) -> list[dict]:
-    """从环境节点到指定终端层的节点链（含各层 command），未命中返回 []。"""
+    """从环境节点到指定终端层的节点链（含各层 command），未命中返回 []。
+
+    写侧是活功能（``/v1/sessions/tree/terminal/layer`` 的 add/update/remove），前端
+    自己沿 ``children`` 走树、不调用这里；本函数是这些写操作之后读回持久化
+    tree.json 的唯一读路径，因此也是 ``tests/test_server.py`` /
+    ``tests/test_category_tree_builder.py`` 断言真实 API 结果的观察点。
+    """
     root = _terminal_root_of(doc)
     if root is None:
         return []
@@ -2844,22 +2846,9 @@ def _conversation_excerpt(chats_dir, session_id: str, limit: int = 10) -> str:
 def _fill_tree_counts(doc: dict) -> None:
     """重算所有根子树的 session_count（attach/classify 后就地保持计数一致）。"""
 
-    def fill(n: dict) -> set:
-        kids = n.get("children", [])
-        if any(isinstance(k, dict) for k in kids):
-            found: set = set()
-            for k in kids:
-                if isinstance(k, dict):
-                    found |= fill(k)
-            n["session_count"] = len(found)
-            return found
-        ids = {c for c in kids if isinstance(c, str)}
-        n["session_count"] = len(ids)
-        return ids
-
     for top in doc.get("tree") or []:
         if isinstance(top, dict):
-            fill(top)
+            fill_tree_node_counts(top)
 
 
 def classify_missing_sessions(doc: dict, chats_dir, llm, rows: list | None = None,
@@ -2956,21 +2945,6 @@ def classify_missing_sessions(doc: dict, chats_dir, llm, rows: list | None = Non
         from runtime.common import atomic_write_json
         atomic_write_json(str(index_path), index)
     return counts
-
-
-def _atomic_write_json(path: Path, doc: dict) -> None:
-    fd, tmp = tempfile.mkstemp(prefix=".tree.", suffix=".tmp", dir=str(path.parent))
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(doc, fh, ensure_ascii=False, indent=2)
-            fh.write("\n")
-        os.replace(tmp, str(path))
-    except BaseException:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
 
 
 def _outline(tree: list[dict], depth: int = 0) -> list[str]:
@@ -3088,7 +3062,7 @@ def main(argv=None) -> int:
         if args.dry_run:
             print("dry-run: not written")
             return 0
-        _atomic_write_json(output, doc)
+        atomic_write_tree_json(output, doc)
         print(f"wrote {output}")
         return 0
 
@@ -3128,7 +3102,7 @@ def main(argv=None) -> int:
         print("\n".join(_outline(doc["tree"])))
         return 0
 
-    _atomic_write_json(output, doc)
+    atomic_write_tree_json(output, doc)
     print(f"wrote {output}")
     print(json.dumps(doc["stats"], ensure_ascii=False, indent=2))
     return 0

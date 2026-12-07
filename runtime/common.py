@@ -12,12 +12,14 @@ from __future__ import annotations
 
 import base64
 import datetime
+import fnmatch
 import hashlib
 import locale
 import json
 import logging
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -832,6 +834,68 @@ def atomic_write_json(path: str, data: dict) -> None:
                 pass
 
 
+def atomic_write_tree_json(path, doc: dict) -> None:
+    """Atomically rewrite a ``tree.json`` document (``chat_data/tree.json``).
+
+    The bytes are what every tree writer has always produced: pretty-printed
+    UTF-8 JSON with a trailing newline, staged in a ``.tree.*.tmp`` file inside
+    the target directory and moved into place with ``os.replace``.  The staged
+    file is unlinked if anything fails (including a KeyboardInterrupt), so a
+    failed rebuild leaves no litter next to the tree.
+
+    It lives here rather than in ``category_tree_builder`` because both modules
+    rewrite tree.json: the builder (rebuild / refresh) and ``session_manager``
+    (mount, unmount, terminal-layer edits).  ``session_manager`` keeps every
+    ``category_tree_builder`` import function-local on purpose -- a module that
+    fails to compile there (the py37 story of
+    ``tests/test_py37_lazy_import_blast_radius.py``) must not take tree edits
+    down with it, and those edits need no builder.
+
+    Raises whatever the write raises (OSError, TypeError from an unserialisable
+    doc); the caller decides whether that is fatal.
+    """
+    target = os.fspath(path)
+    fd, tmp = tempfile.mkstemp(
+        prefix=".tree.", suffix=".tmp", dir=os.path.dirname(target)
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(doc, fh, ensure_ascii=False, indent=2)
+            fh.write("\n")
+        os.replace(tmp, target)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def fill_tree_node_counts(node: dict) -> set:
+    """Recount ``session_count`` for *node* and its whole subtree, in place.
+
+    A node counts the *distinct* session ids under it: a leaf's children are
+    session ids, an inner node unions its children's id sets, so a session
+    mounted twice in one subtree is still counted once.  Returns the ids found,
+    which lets a caller union across roots if it wants to.
+
+    Every tree writer recomputes counts this way after editing the tree
+    (mount / unmount / rebuild); one definition is what stops the sites from
+    drifting apart when the dedup rule changes.
+    """
+    kids = node.get("children", [])
+    if any(isinstance(k, dict) for k in kids):
+        found: set = set()
+        for k in kids:
+            if isinstance(k, dict):
+                found |= fill_tree_node_counts(k)
+        node["session_count"] = len(found)
+        return found
+    ids = {c for c in kids if isinstance(c, str)}
+    node["session_count"] = len(ids)
+    return ids
+
+
 def atomic_write_text(path: str, text: str) -> None:
     """Atomically write *text* to *path*.
 
@@ -1447,10 +1511,6 @@ def get_workspace() -> str:
 # Generic file search
 # ---------------------------------------------------------------------------
 
-import fnmatch
-import shutil
-import subprocess as _subprocess
-
 
 def _split_glob_patterns(patterns: Optional[str]) -> list[str]:
     """Split ``|``-separated glob patterns into normalized, non-empty patterns."""
@@ -1615,7 +1675,7 @@ def search_files(
     # ---- helpers ----------------------------------------------------------
     def _run(cmd: list[str]) -> set[str]:
         try:
-            proc = _subprocess.run(
+            proc = subprocess.run(
                 cmd,
                 capture_output=True,
                 text=True,
@@ -1630,7 +1690,7 @@ def search_files(
             # empty results forever.
             if not (is_windows_handle_error(exc) and heal_std_handles()):
                 raise
-            proc = _subprocess.run(
+            proc = subprocess.run(
                 cmd,
                 capture_output=True,
                 text=True,
@@ -1711,7 +1771,7 @@ def search_files(
                         cmd += ["-e", kw] + sorted(result)
                     result = _run(cmd)
 
-    except _subprocess.TimeoutExpired:
+    except subprocess.TimeoutExpired:
         return set()
     except Exception:
         return set()
