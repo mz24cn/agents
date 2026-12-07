@@ -307,7 +307,7 @@ class InferHandle:
                     "error",
                     {
                         "message": (
-                            f"invalid SSE data"
+                            "invalid SSE data"
                             + (f" in event '{event_name}'" if event_name else "")
                             + f": {data[:200]}"
                         )

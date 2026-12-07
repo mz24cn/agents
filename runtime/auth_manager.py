@@ -120,10 +120,6 @@ class AuthManager:
         with self._lock:
             return self._enabled
 
-    def is_fail_closed(self) -> bool:
-        with self._lock:
-            return self._fail_closed
-
     def cookie_ttl_seconds(self) -> int:
         with self._lock:
             return self._cookie_ttl_seconds

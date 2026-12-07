@@ -8,9 +8,9 @@ from __future__ import annotations
 
 import json
 import os
-from typing import Optional
+from typing import Callable, Optional
 
-from runtime.models import ModelConfig, _resolve_env_placeholders
+from runtime.models import ModelConfig, ToolConfig, _resolve_env_placeholders
 
 
 class ModelRegistry:
@@ -156,11 +156,6 @@ class ModelRegistry:
             config = ModelConfig.from_dict(item)
             self._models[config.model_id] = config
         self._rebuild_labels_index()
-
-
-from typing import Callable
-
-from runtime.models import ToolConfig
 
 
 class ToolRegistry:

@@ -1310,8 +1310,6 @@ class AnthropicProtocol(BaseProtocol):
                 current_tool_use_idx = None
 
             elif event_type == "message_delta":
-                delta = chunk.get("delta", {})
-                stop_reason = delta.get("stop_reason")
                 usage_data = self._extract_usage(chunk)
                 if usage_data:
                     prompt_tokens = max(prompt_tokens, self._input_tokens_from_usage(usage_data))

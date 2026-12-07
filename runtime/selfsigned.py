@@ -386,6 +386,13 @@ def common_name_of(cert_der: bytes) -> str:
     verification (``CERT_NONE`` -- the only mode a self-signed fallback can be
     probed in), so a caller that wants to know *which* certificate a server
     picked has to read it out of the DER itself.
+
+    Nothing in production calls it today: the HTTPS / SNI path selects a
+    certificate by file name and never inspects one it already holds.  It is kept
+    as the read-back the certificate tests use (``tests/test_selfsigned_cert.py``,
+    ``tests/test_https_server.py``) to check that the generated DER really carries
+    the requested CN -- without it those tests could only re-read the generator's
+    own arguments, which proves nothing about the bytes.
     """
     common_name_oid = _oid_value(_OID_COMMON_NAME)
     for tag, body in _der_walk(cert_der):

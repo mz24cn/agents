@@ -4,7 +4,6 @@ import os
 from pathlib import Path
 
 from runtime.execution_analysis import (
-    EXECUTION_ANALYSIS_CACHE_FILENAME,
     EXECUTION_ANALYSIS_CSV_FILENAME,
     EXECUTION_ANALYSIS_JSON_FILENAME,
     analyze_session_execution,
@@ -264,7 +263,6 @@ def test_json_is_returned_directly_while_newer_than_root_conversation(tmp_path):
     csv_path = root / EXECUTION_ANALYSIS_CSV_FILENAME
     json_path = root / EXECUTION_ANALYSIS_JSON_FILENAME
 
-    assert EXECUTION_ANALYSIS_CACHE_FILENAME == EXECUTION_ANALYSIS_JSON_FILENAME
     assert csv_path.is_file()
     assert json_path.is_file()
     assert json_path.stat().st_mtime_ns > conversation_path.stat().st_mtime_ns

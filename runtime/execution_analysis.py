@@ -25,8 +25,6 @@ from typing import Any, Optional
 
 EXECUTION_ANALYSIS_CSV_FILENAME = "execution_analysis.csv"
 EXECUTION_ANALYSIS_JSON_FILENAME = "execution_analysis.json"
-# Backward-compatible name used by callers/tests that treated the JSON as a cache.
-EXECUTION_ANALYSIS_CACHE_FILENAME = EXECUTION_ANALYSIS_JSON_FILENAME
 
 _CSV_FIELDS = (
     "record_type",

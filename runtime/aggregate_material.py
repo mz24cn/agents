@@ -127,16 +127,6 @@ def summary_window_detail(session_manager) -> dict:
     }
 
 
-def resolve_summary_model(session_manager) -> tuple[str, int]:
-    """``(model_id, window)`` —— 与 :func:`category_tree_builder.make_summary_llm`
-    同一解析口径（``SUMMARY_MODEL_ID`` label → 模型注册表），否则"按谁的窗口算"和
-    "实际发给谁"就会分叉。窗口是 :func:`effective_summary_window` 的结果，未知返回
-    ``0``。
-    """
-    detail = summary_window_detail(session_manager)
-    return (detail["model_id"], detail["window"])
-
-
 def material_budget(session_manager, overhead_tokens: int = 0) -> dict:
     """语料可用的 token 预算（估算值），口径见模块文档。
 
