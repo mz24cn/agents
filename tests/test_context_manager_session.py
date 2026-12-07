@@ -1,7 +1,8 @@
 """Tests for ContextManager session management and file I/O (Task 2).
 
 Covers:
-  - Property test: record_tool_call file naming (Task 2.1, Property 7)
+  - Property test: a tool call and its result stay inline in conversation.json
+    (Task 2.1, Property 7 -- rewritten for the storage the code actually uses)
   - Unit tests: session management (Task 2.2)
 """
 
@@ -93,12 +94,12 @@ def test_remove_trailing_assistant_message_preserves_non_assistant_tail() -> Non
 
 
 # ---------------------------------------------------------------------------
-# Property 7: Tool-call file naming convention (Task 2.1)
+# Property 7: where a tool call and its result are stored (Task 2.1)
 # **Validates: Requirements 3.4**
 # ---------------------------------------------------------------------------
 
+
 @given(
-    turn_index=st.integers(min_value=0),
     tool_name=st.text(
         min_size=1,
         alphabet=st.characters(
@@ -107,8 +108,11 @@ def test_remove_trailing_assistant_message_preserves_non_assistant_tail() -> Non
         ),
     ),
 )
-def test_tool_call_file_naming(turn_index: int, tool_name: str) -> None:
-    """record_tool_call is a no-op — returns empty string (tool results stored inline in conversation.json).
+def test_tool_call_and_result_stay_inline_in_conversation_json(tool_name: str) -> None:
+    """Property 7 used to pin the file name of a per-call Markdown record.  That
+    layer is gone, so the property now pins its replacement: the call and the
+    result are part of ``conversation.json`` itself, and a tool call creates no
+    file of its own in the session directory.
 
     **Validates: Requirements 3.4**
     """
@@ -116,21 +120,43 @@ def test_tool_call_file_naming(turn_index: int, tool_name: str) -> None:
         cm = _make_cm(tmp_dir)
         session_id = cm.create_session()
 
-        turns = [_make_turn("user", "hello")]
+        turns = [
+            _make_turn("user", "run it"),
+            ConversationTurn(
+                role="assistant",
+                content="",
+                timestamp="2026-01-01T00:00:00",
+                tool_calls=[{
+                    "id": "call-1",
+                    "name": tool_name,
+                    "arguments": json.dumps({"key": "value"}),
+                }],
+            ),
+            ConversationTurn(
+                role="tool",
+                content="ok",
+                timestamp="2026-01-01T00:00:01",
+                name=tool_name,
+                tool_use_id="call-1",
+            ),
+        ]
         cm.save_conversation(session_id, turns)
 
-        file_path = cm.record_tool_call(
-            session_id=session_id,
-            turn_index=turn_index,
-            tool_name=tool_name,
-            arguments={"key": "value"},
-            result="ok",
-            timestamp="2026-01-01T00:00:00",
-        )
+        session_dir = os.path.join(tmp_dir, session_id)
+        with open(os.path.join(session_dir, "conversation.json"), "r", encoding="utf-8") as fh:
+            messages = json.load(fh)["messages"]
 
-        # record_tool_call is a no-op — always returns empty string
-        assert file_path == "", (
-            f"record_tool_call must return '' (no-op), got '{file_path}'"
+        assert any(m.get("tool_calls") for m in messages), (
+            "the tool call must live inside conversation.json"
+        )
+        assert any(
+            m.get("role") == "tool" and m.get("tool_use_id") == "call-1"
+            for m in messages
+        ), "the tool result must live inside conversation.json"
+
+        stored = sorted(n for n in os.listdir(session_dir) if n != "conversation.json")
+        assert stored == [], (
+            f"a tool call must not create its own file, found {stored}"
         )
 
 
@@ -630,56 +656,3 @@ def test_save_conversation_atomic_write():
 
         conv_path = os.path.join(tmp_dir, session_id, "conversation.json")
         assert os.path.isfile(conv_path), "conversation.json must exist after save"
-
-
-def test_store_artifact_file_written_with_prefix():
-    """store_artifact must write the file with an 'artifact-' prefix."""
-    with tempfile.TemporaryDirectory() as tmp_dir:
-        cm = _make_cm(tmp_dir)
-        session_id = cm.create_session()
-
-        # Seed conversation so references can be updated
-        cm.save_conversation(session_id, [_make_turn("user", "hi")])
-
-        data = b"binary content"
-        file_path = cm.store_artifact(session_id, "report.pdf", data)
-
-        assert os.path.basename(file_path) == "artifact-report.pdf"
-        assert os.path.isfile(file_path)
-        with open(file_path, "rb") as fh:
-            assert fh.read() == data
-
-
-def test_store_artifact_updates_references():
-    """store_artifact must write the artifact file to disk (references field is no longer used)."""
-    with tempfile.TemporaryDirectory() as tmp_dir:
-        cm = _make_cm(tmp_dir)
-        session_id = cm.create_session()
-        cm.save_conversation(session_id, [_make_turn("user", "hi")])
-
-        file_path = cm.store_artifact(session_id, "image.png", b"\x89PNG")
-
-        # Artifact file must exist on disk
-        assert os.path.isfile(file_path), "Artifact file must be written to disk"
-        with open(file_path, "rb") as fh:
-            assert fh.read() == b"\x89PNG"
-
-
-def test_record_tool_call_updates_references():
-    """record_tool_call is a no-op (tool results stored inline in conversation.json)."""
-    with tempfile.TemporaryDirectory() as tmp_dir:
-        cm = _make_cm(tmp_dir)
-        session_id = cm.create_session()
-        cm.save_conversation(session_id, [_make_turn("user", "run exec_cli")])
-
-        result = cm.record_tool_call(
-            session_id=session_id,
-            turn_index=0,
-            tool_name="exec_cli",
-            arguments={"command": "ls"},
-            result="file.txt",
-            timestamp="2026-01-01T00:00:00",
-        )
-
-        # record_tool_call is a no-op — returns empty string, no file written
-        assert result == "", "record_tool_call must return empty string (no-op)"

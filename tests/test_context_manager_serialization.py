@@ -1,9 +1,18 @@
-"""Tests for context_manager.py — data models and serialization utilities.
+"""Tests for context_manager.py — token estimate and front-matter documents.
 
-Covers:
-  - Unit tests for parse_front_matter (Task 1.3)
-  - Property test: conversation round-trip (Task 1.1, Property 1)
-  - Property test: invalid input raises descriptive ValueError (Task 1.2, Property 2)
+Covers the serialization surface that is actually on a live path:
+
+  - estimate_tokens (fast CJK-aware estimate, re-exported from runtime.common)
+  - parse_front_matter (Task 1.3) — the parser every persisted sidecar is read
+    with (``get_summary`` reads summary.md, ``load_memory`` reads memory.md)
+  - serialize_summary / build_front_matter — summary.md is written by the
+    compression path (``_save_summary*``) and read back by ``get_summary``
+
+The Markdown conversation layer (serialize_conversation / parse_conversation /
+serialize_tool_call) was deleted together with the code that used it:
+conversations live in ``conversation.json`` and tool results live inline in it,
+so their round-trip is pinned by tests/test_context_manager_session.py and
+tests/test_context_manager_context.py instead.
 """
 
 from __future__ import annotations
@@ -13,13 +22,9 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from runtime.context_manager import (
-    ConversationTurn,
     estimate_tokens,
-    parse_conversation,
     parse_front_matter,
-    serialize_conversation,
     serialize_summary,
-    serialize_tool_call,
 )
 
 
@@ -38,12 +43,11 @@ def test_estimate_tokens_basic():
 
 
 def test_estimate_tokens_long():
-    text = "a" * 400
-    assert estimate_tokens(text) == 100
+    assert estimate_tokens("a" * 400) == 100
 
 
 # ---------------------------------------------------------------------------
-# Unit tests — parse_front_matter (Task 1.3)
+# Unit tests — parse_front_matter
 # ---------------------------------------------------------------------------
 
 
@@ -117,96 +121,17 @@ def test_parse_front_matter_multiple_fields():
     assert fm["updated_at"] == "2026-01-01T00:00:00"
 
 
-# ---------------------------------------------------------------------------
-# Unit tests — serialize_conversation / parse_conversation
-# ---------------------------------------------------------------------------
+def test_parse_front_matter_numeric_like_value_becomes_int():
+    """The format has no quoting rules: a scalar that *looks* numeric reads back
+    as an int.  Kept as an explicit pin because callers must not assume
+    ``fm["session_id"]`` is a str for hand-edited sidecars -- real session ids
+    (``YYMMDD_HHMMSS``) always carry an underscore, so they stay strings.
+    """
+    fm, _ = parse_front_matter("---\nsession_id: 261201\n---\n")
+    assert fm["session_id"] == 261201
 
-
-def _make_turn(role: str, content: str, ts: str = "2026-01-01T00:00:00") -> ConversationTurn:
-    return ConversationTurn(role=role, content=content, timestamp=ts)
-
-
-def test_serialize_parse_empty_turns():
-    fm = {
-        "session_id": "s1",
-        "created_at": "2026-01-01T00:00:00",
-        "updated_at": "2026-01-01T00:00:00",
-        "turn_count": 0,
-        "references": [],
-    }
-    text = serialize_conversation([], fm)
-    fm2, turns = parse_conversation(text)
-    assert turns == []
-    assert fm2["session_id"] == "s1"
-
-
-def test_serialize_parse_single_turn():
-    turns = [_make_turn("user", "Hello!", "2026-01-01T10:00:00")]
-    fm = {
-        "session_id": "s2",
-        "created_at": "2026-01-01T10:00:00",
-        "updated_at": "2026-01-01T10:00:00",
-        "turn_count": 1,
-        "references": [],
-    }
-    text = serialize_conversation(turns, fm)
-    fm2, parsed = parse_conversation(text)
-    assert len(parsed) == 1
-    assert parsed[0].role == "user"
-    assert parsed[0].content == "Hello!"
-    assert parsed[0].timestamp == "2026-01-01T10:00:00"
-
-
-def test_serialize_parse_multiple_turns():
-    turns = [
-        _make_turn("user", "What is 2+2?", "2026-01-01T10:00:00"),
-        _make_turn("assistant", "4", "2026-01-01T10:00:01"),
-        _make_turn("user", "Thanks!", "2026-01-01T10:00:02"),
-    ]
-    fm = {
-        "session_id": "s3",
-        "created_at": "2026-01-01T10:00:00",
-        "updated_at": "2026-01-01T10:00:02",
-        "turn_count": 3,
-        "references": [],
-    }
-    text = serialize_conversation(turns, fm)
-    _, parsed = parse_conversation(text)
-    assert len(parsed) == 3
-    for orig, got in zip(turns, parsed):
-        assert got.role == orig.role
-        assert got.content == orig.content
-        assert got.timestamp == orig.timestamp
-
-
-def test_parse_conversation_missing_opening_delimiter():
-    with pytest.raises(ValueError):
-        parse_conversation("no front matter\n## Turn 0 [ts]\n**role:** user\n\nhello\n")
-
-
-def test_parse_conversation_missing_closing_delimiter():
-    with pytest.raises(ValueError):
-        parse_conversation("---\nsession_id: s1\n")
-
-
-def test_parse_conversation_missing_role_line():
-    doc = "---\nsession_id: s1\n---\n## Turn 0 [2026-01-01T00:00:00]\nno role here\n"
-    with pytest.raises(ValueError, match="role"):
-        parse_conversation(doc)
-
-
-# ---------------------------------------------------------------------------
-# Unit tests — serialize_tool_call
-# ---------------------------------------------------------------------------
-
-
-def test_serialize_tool_call_structure():
-    fm = {"tool_name": "exec_cli", "session_id": "s1", "turn_index": 0, "timestamp": "2026-01-01T00:00:00"}
-    text = serialize_tool_call(fm, {"command": "ls"}, "file.txt")
-    assert "## Arguments" in text
-    assert "## Result" in text
-    assert "ls" in text
-    assert "file.txt" in text
+    fm, _ = parse_front_matter("---\nsession_id: 261201_173713\n---\n")
+    assert fm["session_id"] == "261201_173713"
 
 
 # ---------------------------------------------------------------------------
@@ -225,17 +150,6 @@ def test_serialize_summary_structure():
 # Hypothesis strategies
 # ---------------------------------------------------------------------------
 
-# Safe text: printable ASCII excluding characters that would break the
-# Markdown turn-header format (brackets, newlines in timestamps, etc.)
-safe_text_st = st.text(
-    alphabet=st.characters(
-        whitelist_categories=("Lu", "Ll", "Nd", "Zs"),
-        whitelist_characters=" .,!?-_",
-    ),
-    min_size=0,
-    max_size=200,
-)
-
 # Timestamp: simple ISO-like string without brackets
 timestamp_st = st.builds(
     lambda y, m, d, h, mi, s: f"{y:04d}-{m:02d}-{d:02d}T{h:02d}:{mi:02d}:{s:02d}",
@@ -247,68 +161,60 @@ timestamp_st = st.builds(
     s=st.integers(min_value=0, max_value=59),
 )
 
-role_st = st.sampled_from(["user", "assistant", "function"])
+# Front-matter scalar values as the compression path writes them: ids, counters
+# and timestamps (no nesting -- summary.md's front matter has no such fields).
+# An id never starts with a digit here because session ids are timestamps
+# (``YYMMDD_HHMMSS``); a fully numeric id would read back as an int, which is
+# pinned on its own by test_parse_front_matter_numeric_like_value_becomes_int.
+session_id_st = st.from_regex(r"[A-Za-z][A-Za-z0-9_-]{0,29}", fullmatch=True)
 
+summary_front_matter_st = st.fixed_dictionaries(
+    {
+        "session_id": session_id_st,
+        "summary_version": st.integers(min_value=0, max_value=10_000),
+        "summarized_up_to_turn": st.integers(min_value=-1, max_value=10_000),
+        "updated_at": timestamp_st,
+    }
+)
 
-def conversation_turn_strategy():
-    return st.builds(
-        ConversationTurn,
-        role=role_st,
-        content=safe_text_st,
-        timestamp=timestamp_st,
-        name=st.none(),
-        tool_calls=st.none(),
-    )
-
-
-def front_matter_strategy(turns_count: int):
-    return st.fixed_dictionaries(
-        {
-            "session_id": st.text(
-                alphabet=st.characters(whitelist_categories=("Lu", "Ll", "Nd"), whitelist_characters="-_"),
-                min_size=1,
-                max_size=30,
-            ),
-            "created_at": timestamp_st,
-            "updated_at": timestamp_st,
-            "turn_count": st.just(turns_count),
-            "references": st.just([]),
-        }
-    )
+# Summary body: printable ASCII text without the front-matter delimiter, which
+# is what a model-produced summary is (paragraphs of prose).
+summary_body_st = st.text(
+    alphabet=st.characters(
+        whitelist_categories=("Lu", "Ll", "Nd", "Zs"),
+        whitelist_characters=" .,!?-_:",
+    ),
+    min_size=0,
+    max_size=400,
+)
 
 
 # ---------------------------------------------------------------------------
-# Property 1: Conversation round-trip (Task 1.1)
+# Property 1: summary.md round-trip (Task 1.1, rewritten for the live path)
 # **Validates: Requirements 2.5, 11.3**
 # ---------------------------------------------------------------------------
 
 
-@given(turns=st.lists(conversation_turn_strategy(), min_size=0, max_size=50))
-def test_conversation_roundtrip(turns: list[ConversationTurn]) -> None:
-    """For any valid list of ConversationTurns, serialize then parse must
-    produce an equivalent list.
+@settings(deadline=None)
+@given(front_matter=summary_front_matter_st, body=summary_body_st)
+def test_summary_roundtrip(front_matter: dict, body: str) -> None:
+    """A summary written by ``serialize_summary`` must read back through
+    ``parse_front_matter`` with its front matter and body intact -- the exact
+    pair of calls that writes and reads ``summary.md``.
 
     **Validates: Requirements 2.5, 11.3**
     """
-    fm = {
-        "session_id": "test-session",
-        "created_at": "2026-01-01T00:00:00",
-        "updated_at": "2026-01-01T00:00:00",
-        "turn_count": len(turns),
-        "references": [],
-    }
-    text = serialize_conversation(turns, fm)
-    _, parsed = parse_conversation(text)
+    text = serialize_summary(front_matter, body)
+    parsed_fm, parsed_body = parse_front_matter(text)
 
-    assert len(parsed) == len(turns)
-    for orig, got in zip(turns, parsed):
-        assert got.role == orig.role
-        assert got.content == orig.content
-        assert got.timestamp == orig.timestamp
+    for key, value in front_matter.items():
+        assert parsed_fm[key] == value
+    # The body survives modulo the trailing-newline convention of the format.
+    assert parsed_body.strip("\n") == body.strip("\n")
 
 
 # ---------------------------------------------------------------------------
-# Property 2: Invalid input raises descriptive ValueError (Task 1.2)
+# Property 2: invalid front matter raises descriptive ValueError (Task 1.2)
 # **Validates: Requirements 11.4**
 # ---------------------------------------------------------------------------
 
@@ -318,13 +224,14 @@ def test_conversation_roundtrip(turns: list[ConversationTurn]) -> None:
     missing_close=st.booleans(),
     payload=st.text(min_size=0, max_size=100),
 )
-def test_parse_conversation_invalid_raises_value_error(
+def test_parse_front_matter_invalid_raises_value_error(
     missing_open: bool,
     missing_close: bool,
     payload: str,
 ) -> None:
-    """parse_conversation must raise ValueError with a descriptive message for
-    any input that is missing '---' delimiters.
+    """``parse_front_matter`` must raise ValueError with a descriptive message
+    for any input that is missing '---' delimiters -- a truncated summary.md is
+    read by ``get_summary``, and a silent fallback there hides a write failure.
 
     **Validates: Requirements 11.4**
     """
@@ -335,16 +242,11 @@ def test_parse_conversation_invalid_raises_value_error(
         # Opening --- but no closing ---
         text = f"---\nsession_id: s1\n{payload}"
     else:
-        # Both delimiters present but body has no turn headers (non-empty body)
-        # Only invalid if body is non-empty and non-whitespace
-        if payload.strip():
-            text = f"---\nsession_id: s1\n---\n{payload}"
-        else:
-            # Empty/whitespace body is valid (zero turns) — skip
-            return
+        # Both delimiters present -- valid front matter, nothing to assert
+        return
 
     with pytest.raises(ValueError) as exc_info:
-        parse_conversation(text)
+        parse_front_matter(text)
 
     # The error message must contain some position/location description
     error_msg = str(exc_info.value)

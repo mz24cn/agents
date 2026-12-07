@@ -1,7 +1,7 @@
 """Tests for ContextManager rolling summary and structured memory (Task 4).
 
 Covers:
-  - Property test: extract_memory confidence filtering (Task 4.1, Property 5)
+  - Property test: compress_context memory confidence filtering (Task 4.1, Property 5)
   - Property test: get_memory_entries type filtering (Task 4.2, Property 8)
   - Unit tests: summary and memory (Task 4.3)
 """
@@ -173,7 +173,7 @@ def test_memory_filter_by_type(
 # ---------------------------------------------------------------------------
 
 
-def test_update_rolling_summary_triggers_after_k_turns():
+def test_compress_context_triggers_after_k_turns():
     """When last_total_tokens exceeds max_tokens_in_context, summary.md must be created."""
     with tempfile.TemporaryDirectory() as tmp_dir:
         cm = _make_cm(tmp_dir, recent_turns_k=2, max_tokens_in_context=1000)
@@ -181,13 +181,13 @@ def test_update_rolling_summary_triggers_after_k_turns():
 
         turns = [_make_turn(content=f"turn {i}") for i in range(4)]
         # Pass last_total_tokens above the threshold to trigger compression
-        cm.update_rolling_summary(session_id, turns, last_total_tokens=2000)
+        cm.compress_context(session_id, turns, last_total_tokens=2000)
 
         summary_path = os.path.join(tmp_dir, session_id, "summary.md")
         assert os.path.isfile(summary_path), "summary.md must be created when last_total_tokens > max_tokens_in_context"
 
 
-def test_update_rolling_summary_not_triggered_when_turns_le_k():
+def test_compress_context_not_triggered_when_turns_le_k():
     """When last_total_tokens is below the threshold, summary.md must NOT be created."""
     with tempfile.TemporaryDirectory() as tmp_dir:
         cm = _make_cm(tmp_dir, recent_turns_k=2, max_tokens_in_context=1000)
@@ -195,7 +195,7 @@ def test_update_rolling_summary_not_triggered_when_turns_le_k():
 
         turns = [_make_turn(content=f"turn {i}") for i in range(2)]
         # Pass last_total_tokens below the threshold — no compression
-        cm.update_rolling_summary(session_id, turns, last_total_tokens=500)
+        cm.compress_context(session_id, turns, last_total_tokens=500)
 
         summary_path = os.path.join(tmp_dir, session_id, "summary.md")
         assert not os.path.isfile(summary_path), (
@@ -204,7 +204,7 @@ def test_update_rolling_summary_not_triggered_when_turns_le_k():
 
 
 def test_summary_version_increments():
-    """Calling update_rolling_summary twice with NEW turns (both above threshold)
+    """Calling compress_context twice with NEW turns (both above threshold)
     must increment summary_version from 1 to 2.
 
     Compression is incremental: a call with no new turns (all already covered
@@ -216,14 +216,14 @@ def test_summary_version_increments():
 
         turns = [_make_turn(content=f"turn {i}") for i in range(4)]
 
-        cm.update_rolling_summary(session_id, turns, last_total_tokens=2000)
+        cm.compress_context(session_id, turns, last_total_tokens=2000)
         _, fm1 = cm.get_summary(session_id)
         assert fm1.get("summary_version") == 1, (
             f"First summary_version must be 1, got {fm1.get('summary_version')}"
         )
 
         # No new turns — incremental compression has nothing to do.
-        cm.update_rolling_summary(session_id, turns, last_total_tokens=2000)
+        cm.compress_context(session_id, turns, last_total_tokens=2000)
         _, fm_noop = cm.get_summary(session_id)
         assert fm_noop.get("summary_version") == 1, (
             f"Version must NOT change when there are no new turns, "
@@ -232,7 +232,7 @@ def test_summary_version_increments():
 
         # Two new turns — the delta since the previous summary triggers v2.
         turns.extend(_make_turn(content=f"turn {i}") for i in range(4, 6))
-        cm.update_rolling_summary(session_id, turns, last_total_tokens=2000)
+        cm.compress_context(session_id, turns, last_total_tokens=2000)
         _, fm2 = cm.get_summary(session_id)
         assert fm2.get("summary_version") == 2, (
             f"Second summary_version must be 2, got {fm2.get('summary_version')}"
@@ -258,7 +258,7 @@ def test_summary_failure_preserves_old():
         turns = [_make_turn(content=f"turn {i}") for i in range(4)]
 
         # First call succeeds
-        cm.update_rolling_summary(session_id, turns, last_total_tokens=2000)
+        cm.compress_context(session_id, turns, last_total_tokens=2000)
         text1, fm1 = cm.get_summary(session_id)
         assert text1.strip() == "first summary"
         assert fm1.get("summary_version") == 1
@@ -266,7 +266,7 @@ def test_summary_failure_preserves_old():
         # Add a new turn so the second call actually attempts the LLM,
         # which now fails — old summary must be preserved.
         turns.append(_make_turn(content="turn 4"))
-        cm.update_rolling_summary(session_id, turns, last_total_tokens=2000)
+        cm.compress_context(session_id, turns, last_total_tokens=2000)
         text2, fm2 = cm.get_summary(session_id)
         assert text2.strip() == "first summary", (
             "Old summary must be preserved when LLM call fails"
@@ -287,8 +287,9 @@ def test_get_summary_returns_empty_when_no_file():
         assert fm == {}
 
 
-def test_update_rolling_summary_skipped_when_no_model():
-    """update_rolling_summary must be a no-op when SUMMARY_MODEL_ID resolves to no registered model."""
+def test_compress_context_summary_not_written_when_model_unresolved():
+    """compress_context must not write summary.md when SUMMARY_MODEL_ID resolves
+    to no registered model."""
     import os as _os
 
     from runtime.registry import ModelRegistry
@@ -308,7 +309,7 @@ def test_update_rolling_summary_skipped_when_no_model():
             session_id = cm.create_session()
 
             turns = [_make_turn(content=f"turn {i}") for i in range(4)]
-            cm.update_rolling_summary(session_id, turns, last_total_tokens=2000)
+            cm.compress_context(session_id, turns, last_total_tokens=2000)
 
             summary_path = os.path.join(tmp_dir, session_id, "summary.md")
             assert not os.path.isfile(summary_path), (
@@ -350,7 +351,7 @@ def test_summary_model_resolved_via_registry_label():
 
             session_id = cm.create_session()
             turns = [_make_turn(content=f"turn {i}") for i in range(4)]
-            cm.update_rolling_summary(session_id, turns, last_total_tokens=2000)
+            cm.compress_context(session_id, turns, last_total_tokens=2000)
 
             summary_path = os.path.join(tmp_dir, session_id, "summary.md")
             assert os.path.isfile(summary_path), (
@@ -454,7 +455,7 @@ def test_get_memory_entries_by_type():
         assert len(all_entries) == 4
 
 
-def test_extract_memory_skipped_when_no_model():
+def test_compress_context_memory_not_written_when_model_unresolved():
     """compress_context must be a no-op when SUMMARY_MODEL_ID resolves to no registered model."""
     called = {"n": 0}
 
@@ -481,7 +482,7 @@ def test_extract_memory_skipped_when_no_model():
         assert cm.get_memory_entries(session_id) == []
 
 
-def test_extract_memory_failure_logs_warning_and_skips(caplog):
+def test_compress_context_logs_warning_when_infer_fails(caplog):
     """When infer_fn raises, compress_context must log a warning and not raise."""
     import logging
 

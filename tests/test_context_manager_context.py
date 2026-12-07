@@ -1,10 +1,9 @@
-"""Tests for ContextManager context assembly and observability (Task 5).
+"""Tests for ContextManager context assembly (Task 5).
 
 Covers:
   - Property test: assemble_context ordering invariant (Task 5.1, Property 3)
   - Property test: token budget constraint (Task 5.2, Property 4)
-  - Property test: introspect consistency (Task 5.3, Property 6)
-  - Unit tests: ordering, token budget, introspect (Task 5.4)
+  - Unit tests: ordering, token budget (Task 5.4)
 """
 
 from __future__ import annotations
@@ -23,7 +22,6 @@ from runtime.context_manager import (
     ContextManager,
     ConversationTurn,
     MemoryEntry,
-    IntrospectionSnapshot,
     estimate_tokens,
     serialize_summary,
 )
@@ -284,37 +282,6 @@ def test_token_budget_respected(state: dict, budget: int) -> None:
     total_tokens = sum(estimate_tokens(str(msg)) for msg in result)
     assert total_tokens <= budget, (
         f"Assembled context ({total_tokens} tokens) exceeds budget ({budget} tokens)"
-    )
-
-
-# ---------------------------------------------------------------------------
-# Property 6: Introspect consistency (Task 5.3)
-# Feature: context-manager, Property 6: 可观测性快照一致性
-# **Validates: Requirements 9.2, 9.5**
-# ---------------------------------------------------------------------------
-
-
-@given(state=session_state_strategy())
-def test_introspect_consistency(state: dict) -> None:
-    """introspect snapshot must satisfy total_turns == summarized_turns + recent_window_size
-    and memory_entry_count == sum(memory_entries_by_type.values()).
-
-    **Validates: Requirements 9.2, 9.5**
-    """
-    with tempfile.TemporaryDirectory() as tmp_dir:
-        cm, session_id = _build_cm_from_state(tmp_dir, state)
-        snapshot = cm.introspect(session_id)
-
-    assert snapshot.total_turns == snapshot.summarized_turns + snapshot.recent_window_size, (
-        f"total_turns ({snapshot.total_turns}) != "
-        f"summarized_turns ({snapshot.summarized_turns}) + "
-        f"recent_window_size ({snapshot.recent_window_size})"
-    )
-
-    assert snapshot.memory_entry_count == sum(snapshot.memory_entries_by_type.values()), (
-        f"memory_entry_count ({snapshot.memory_entry_count}) != "
-        f"sum(memory_entries_by_type.values()) "
-        f"({sum(snapshot.memory_entries_by_type.values())})"
     )
 
 
@@ -651,65 +618,3 @@ def test_assemble_context_zero_budget_means_no_limit():
 
         assert result_no_budget == result_zero_budget
         assert result_no_budget == result_neg_budget
-
-
-def test_introspect_consistency_unit():
-    """introspect snapshot invariants must hold for a concrete session."""
-    with tempfile.TemporaryDirectory() as tmp_dir:
-        cm = _make_cm(tmp_dir, recent_turns_k=3)
-        session_id = cm.create_session()
-
-        # 5 turns, summary covers first 2 (summarized_up_to_turn=1)
-        turns = [_make_turn(content=f"turn {i}") for i in range(5)]
-        cm.save_conversation(session_id, turns)
-        _write_summary(
-            cm, session_id, "Summary of turns 0-1.",
-            summary_version=1, summarized_up_to_turn=1
-        )
-
-        # 4 memory entries: 3 facts, 1 decision
-        cm._memory_store[session_id] = [
-            MemoryEntry("fact", "fact 1", 0, 0.9, "2026-01-01T00:00:00"),
-            MemoryEntry("fact", "fact 2", 1, 0.85, "2026-01-01T00:00:00"),
-            MemoryEntry("fact", "fact 3", 2, 0.8, "2026-01-01T00:00:00"),
-            MemoryEntry("decision", "decision 1", 3, 0.95, "2026-01-01T00:00:00"),
-        ]
-
-        snapshot = cm.introspect(session_id)
-
-        # Invariant 1
-        assert snapshot.total_turns == snapshot.summarized_turns + snapshot.recent_window_size, (
-            f"total_turns ({snapshot.total_turns}) != "
-            f"summarized_turns ({snapshot.summarized_turns}) + "
-            f"recent_window_size ({snapshot.recent_window_size})"
-        )
-
-        # Invariant 2
-        assert snapshot.memory_entry_count == sum(snapshot.memory_entries_by_type.values()), (
-            "memory_entry_count must equal sum of memory_entries_by_type values"
-        )
-
-        # Concrete checks
-        assert snapshot.total_turns == 5
-        assert snapshot.memory_entry_count == 4
-        assert snapshot.memory_entries_by_type.get("fact", 0) == 3
-        assert snapshot.memory_entries_by_type.get("decision", 0) == 1
-        assert snapshot.summary_version == 1
-        assert snapshot.token_budget is None
-
-
-def test_introspect_no_summary_no_turns():
-    """introspect on a fresh session must return zeros for turn/summary fields."""
-    with tempfile.TemporaryDirectory() as tmp_dir:
-        cm = _make_cm(tmp_dir)
-        session_id = cm.create_session()
-
-        snapshot = cm.introspect(session_id)
-
-        assert snapshot.total_turns == 0
-        assert snapshot.summarized_turns == 0
-        assert snapshot.recent_window_size == 0
-        assert snapshot.memory_entry_count == 0
-        assert snapshot.memory_entries_by_type == {}
-        assert snapshot.summary_version == 0
-        assert snapshot.total_turns == snapshot.summarized_turns + snapshot.recent_window_size

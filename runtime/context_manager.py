@@ -189,33 +189,6 @@ class MemoryEntry:
     created_at: str
 
 
-@dataclass
-class IntrospectionSnapshot:
-    """Observability snapshot of the current context management state.
-
-    Attributes:
-        session_id: Unique session identifier.
-        total_turns: Total number of conversation turns recorded.
-        summarized_turns: Number of turns compressed into the rolling summary.
-        recent_window_size: Number of recent turns retained in full (≤ K).
-        memory_entry_count: Total number of structured memory entries.
-        memory_entries_by_type: Count of entries per entry_type.
-        summary_version: Rolling summary version (0 = no summary yet).
-        estimated_context_tokens: Estimated token count of the assembled context.
-        token_budget: Optional token budget limit.
-    """
-
-    session_id: str
-    total_turns: int
-    summarized_turns: int
-    recent_window_size: int
-    memory_entry_count: int
-    memory_entries_by_type: dict[str, int]
-    summary_version: int
-    estimated_context_tokens: int
-    token_budget: Optional[int]
-
-
 # ---------------------------------------------------------------------------
 # Token estimation & shared utilities (re-exported from common)
 # ---------------------------------------------------------------------------
@@ -230,152 +203,13 @@ from runtime.common import (  # noqa: F401 — re-export
 # Lightweight YAML front-matter parser (delegated to common)
 # ---------------------------------------------------------------------------
 
-from runtime.common import (  # noqa: F401 — re-export for backward compat
-    _parse_yaml_value,
-    _parse_yaml_block,
+# ``parse_front_matter`` / ``build_front_matter`` stay re-exported here: the
+# persisted sidecar files (summary.md, memory.md) are front-matter documents,
+# and both this module and its tests reach them through this name.
+from runtime.common import (
     parse_front_matter,
-    serialize_yaml_value as _serialize_yaml_value,
     build_front_matter as _build_front_matter,
 )
-
-
-# ---------------------------------------------------------------------------
-# Conversation serialization / deserialization
-# ---------------------------------------------------------------------------
-
-
-def serialize_conversation(
-    turns: list[ConversationTurn],
-    front_matter: dict,
-) -> str:
-    """Serialize conversation turns to a front-matter + Markdown string.
-
-    The front-matter contains the fields provided in *front_matter*.
-    Each turn is rendered as::
-
-        ## Turn {i} [{timestamp}]
-        **role:** {role}
-
-        {content}
-
-    Args:
-        turns: List of :class:`ConversationTurn` objects.
-        front_matter: Dict with keys such as ``session_id``, ``created_at``,
-            ``updated_at``, ``turn_count``, ``references``.
-
-    Returns:
-        A string with YAML front-matter followed by Markdown body.
-    """
-    header = _build_front_matter(front_matter)
-    body_parts = []
-    for i, turn in enumerate(turns):
-        section = f"## Turn {i} [{turn.timestamp}]\n**role:** {turn.role}\n\n{turn.content}\n"
-        body_parts.append(section)
-    body = "\n".join(body_parts)
-    return header + "\n" + body
-
-
-def parse_conversation(text: str) -> tuple[dict, list[ConversationTurn]]:
-    """Parse a front-matter + Markdown string back to structured conversation data.
-
-    Args:
-        text: Raw document text produced by :func:`serialize_conversation`.
-
-    Returns:
-        A ``(front_matter_dict, list[ConversationTurn])`` tuple.
-
-    Raises:
-        ValueError: When the input is missing ``---`` delimiters, has malformed
-            YAML, or contains truncated / malformed turn sections.
-    """
-    try:
-        front_matter, body = parse_front_matter(text)
-    except ValueError:
-        raise  # re-raise with original message
-
-    turns: list[ConversationTurn] = []
-
-    if not body.strip():
-        return front_matter, turns
-
-    # Split body into turn sections using "## Turn N [timestamp]" headers
-    turn_pattern = re.compile(
-        r"^## Turn (\d+) \[([^\]]*)\][ \t]*$", re.MULTILINE
-    )
-    matches = list(turn_pattern.finditer(body))
-
-    if not matches:
-        # Body has content but no turn headers — malformed
-        raise ValueError(
-            "Invalid conversation body: no '## Turn N [timestamp]' headers found"
-        )
-
-    for idx, match in enumerate(matches):
-        turn_index = int(match.group(1))
-        timestamp = match.group(2)
-
-        # Extract section content between this header and the next
-        section_start = match.end()
-        section_end = matches[idx + 1].start() if idx + 1 < len(matches) else len(body)
-        section = body[section_start:section_end]
-
-        # Parse **role:** line
-        role_match = re.search(r"^\*\*role:\*\*\s*(.+)$", section, re.MULTILINE)
-        if role_match is None:
-            raise ValueError(
-                f"Invalid conversation body: missing '**role:**' in Turn {turn_index}"
-            )
-        role = role_match.group(1).strip()
-
-        # Content is everything after the role line — strip only surrounding newlines
-        role_end = role_match.end()
-        content_raw = section[role_end:]
-        # Strip leading newline(s) and trailing newline(s) only
-        content = content_raw.lstrip("\n\r").rstrip("\n\r")
-
-        turns.append(
-            ConversationTurn(
-                role=role,
-                content=content,
-                timestamp=timestamp,
-            )
-        )
-
-    return front_matter, turns
-
-
-# ---------------------------------------------------------------------------
-# Tool call serialization
-# ---------------------------------------------------------------------------
-
-
-def serialize_tool_call(
-    front_matter: dict,
-    arguments: dict,
-    result: str,
-) -> str:
-    """Serialize a tool call record to a front-matter + Markdown string.
-
-    The Markdown body contains ``## Arguments`` and ``## Result`` sections.
-
-    Args:
-        front_matter: Dict with keys such as ``tool_name``, ``session_id``,
-            ``turn_index``, ``timestamp``.
-        arguments: Tool call arguments dict (serialized as JSON in the body).
-        result: Tool call result string.
-
-    Returns:
-        A string with YAML front-matter followed by Markdown body.
-    """
-    import json
-
-    header = _build_front_matter(front_matter)
-    args_json = json.dumps(arguments, ensure_ascii=False, indent=2)
-    body = (
-        f"## Arguments\n\n```json\n{args_json}\n```\n\n"
-        f"## Result\n\n```\n{result}\n```\n"
-    )
-    return header + "\n" + body
 
 
 # ---------------------------------------------------------------------------
@@ -559,7 +393,6 @@ from runtime.common import (  # noqa: E402
     estimate_llm_tokens as _estimate_tokens_fast,
     env_int,
     get_prompt_token_calibration,
-    record_prompt_token_calibration,
     sha256_bytes,
 )
 
@@ -1059,7 +892,9 @@ import tempfile
 import time
 
 from runtime.common import now_iso
-from typing import Callable, Optional
+# ``Optional`` already comes in at the top of the module; only ``Callable`` is
+# first needed by this section, so it is imported here rather than duplicated.
+from typing import Callable
 
 from runtime.common import (
     get_workspace,
@@ -1896,8 +1731,9 @@ class _CompressionSpan:
 
 
 class ContextManager:
-    """Manages multi-turn conversation sessions: directory creation, file I/O,
-    tool call recording, and artifact storage.
+    """Manages multi-turn conversation sessions: directory creation,
+    ``conversation.json`` I/O, rolling summaries, structured memory and
+    context assembly.
 
     Args:
         infer_fn: Callable used for LLM-assisted operations (summarization,
@@ -2185,7 +2021,7 @@ class ContextManager:
             turns: Conversation turns to persist.
             last_total_tokens: Total token count (prompt + completion) of the
                 most recent inference round.  Stored in ``meta`` so that
-                ``update_rolling_summary`` can use it as a compression trigger.
+                :meth:`compress_context` can use it as a compression trigger.
             extra_meta: Optional dict of additional fields to merge into the
                 ``meta`` block (e.g. ``parent_session_id``, ``tool_ids``).
                 These are written alongside the standard fields in one atomic
@@ -2969,28 +2805,11 @@ class ContextManager:
         }
 
     # ------------------------------------------------------------------
-    # Tool call recording
-    # ------------------------------------------------------------------
-
-    def record_tool_call(
-        self,
-        session_id: str,
-        turn_index: int,
-        tool_name: str,
-        arguments: dict,
-        result: str,
-        timestamp: str,
-    ) -> str:
-        """No-op — tool call results are now stored inline in ``conversation.json``.
-
-        Kept for API compatibility; callers should be updated to stop calling this.
-        Returns an empty string.
-        """
-        return ""
-
-    # ------------------------------------------------------------------
     # Rolling summary
     # ------------------------------------------------------------------
+    # Tool-call *recording* used to write one front-matter + Markdown file per
+    # call; results have lived inline in ``conversation.json`` ever since, so
+    # there is no separate recording step left to keep a compatibility shim for.
 
     def _summary_path(self, session_id: str) -> str:
         return os.path.join(self._chats_dir, session_id, "summary.md")
@@ -3032,16 +2851,6 @@ class ContextManager:
             return meta if isinstance(meta, dict) else {}
         except (ValueError, OSError):
             return {}
-
-    def update_rolling_summary(
-        self, session_id: str, turns: list[ConversationTurn],
-        last_total_tokens: Optional[int] = None,
-    ) -> None:
-        """Trigger context compression for *session_id* if the token threshold is exceeded.
-
-        Delegates to :meth:`compress_context`.  Kept for backward compatibility.
-        """
-        self.compress_context(session_id, turns, last_total_tokens=last_total_tokens)
 
     # ------------------------------------------------------------------
     # Memory persistence
@@ -4241,20 +4050,8 @@ class ContextManager:
         return (body, fm)
 
     # ------------------------------------------------------------------
-    # Structured memory (public API — kept for backward compatibility)
+    # Structured memory (public API)
     # ------------------------------------------------------------------
-
-    def extract_memory(
-        self,
-        session_id: str,
-        turns: list[ConversationTurn],
-        last_total_tokens: Optional[int] = None,
-    ) -> None:
-        """Trigger context compression for *session_id* if the token threshold is exceeded.
-
-        Delegates to :meth:`compress_context`.  Kept for backward compatibility.
-        """
-        self.compress_context(session_id, turns, last_total_tokens=last_total_tokens)
 
     def get_memory_entries(
         self,
@@ -4289,43 +4086,6 @@ class ContextManager:
         return entries
 
     # ------------------------------------------------------------------
-    # Artifact storage
-    # ------------------------------------------------------------------
-
-    def store_artifact(self, session_id: str, filename: str, data: bytes) -> str:
-        """Write *data* as ``artifact-{filename}`` in the session directory.
-
-        Args:
-            session_id: Target session.
-            filename: Original filename (will be prefixed with ``artifact-``).
-            data: Raw bytes to write.
-
-        Returns:
-            Absolute path to the stored artifact file.
-        """
-        artifact_name = f"artifact-{filename}"
-        file_path = os.path.join(self._chats_dir, session_id, artifact_name)
-
-        # Atomic binary write
-        dir_path = os.path.dirname(file_path)
-        fd, tmp_path = tempfile.mkstemp(dir=dir_path)
-        try:
-            with os.fdopen(fd, "wb") as fh:
-                fh.write(data)
-            os.replace(tmp_path, file_path)
-        except Exception:
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
-            raise
-
-        # Update references in conversation.md
-        self._add_reference(session_id, artifact_name)
-
-        return file_path
-
-    # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------
 
@@ -4333,12 +4093,6 @@ class ContextManager:
     def _atomic_write(path: str, text: str) -> None:
         """Write *text* to *path* atomically (temp file + os.replace)."""
         atomic_write_text(path, text)
-
-    def _add_reference(self, session_id: str, ref: str) -> None:
-        """No-op — references were part of the old Markdown format.
-
-        Kept for API compatibility only.
-        """
 
     # ------------------------------------------------------------------
     # Context assembly
@@ -4690,75 +4444,3 @@ class ContextManager:
                 assembled = ([merged_system] if merged_system is not None else []) + turn_msgs + new_messages
 
         return assembled
-
-    # ------------------------------------------------------------------
-    # Observability
-    # ------------------------------------------------------------------
-
-    def introspect(self, session_id: str) -> "IntrospectionSnapshot":
-        """Return an observability snapshot for *session_id*.
-
-        Computed from live state — never cached.
-
-        The following invariants always hold in the returned snapshot:
-        - ``total_turns == summarized_turns + recent_window_size``
-        - ``memory_entry_count == sum(memory_entries_by_type.values())``
-
-        Args:
-            session_id: Target session.
-
-        Returns:
-            An :class:`IntrospectionSnapshot` instance.
-        """
-        # total_turns
-        try:
-            turns = self.load_conversation(session_id)
-            total_turns = len(turns)
-        except (FileNotFoundError, ValueError):
-            total_turns = 0
-
-        # summarized_turns and summary_version
-        _, summary_fm = self.get_summary(session_id)
-        if summary_fm:
-            raw_summarized = summary_fm.get("summarized_up_to_turn", -1)
-            summarized_turns = int(raw_summarized) + 1 if isinstance(raw_summarized, int) else 0
-            summary_version = int(summary_fm.get("summary_version", 0))
-        else:
-            summarized_turns = 0
-            summary_version = 0
-
-        # recent_window_size: clamped to [0, K]
-        k = self._recent_turns_k
-        raw_window = total_turns - summarized_turns
-        recent_window_size = max(0, min(raw_window, k))
-
-        # Enforce invariant: total_turns == summarized_turns + recent_window_size
-        # Adjust summarized_turns if needed (e.g. when total_turns < summarized_turns)
-        summarized_turns = total_turns - recent_window_size
-
-        # Memory entries
-        all_entries = self.get_memory_entries(session_id)
-        memory_entry_count = len(all_entries)
-        memory_entries_by_type: dict[str, int] = {}
-        for entry in all_entries:
-            memory_entries_by_type[entry.entry_type] = (
-                memory_entries_by_type.get(entry.entry_type, 0) + 1
-            )
-
-        # Estimated context tokens
-        assembled = self.assemble_context(session_id, [])
-        estimated_context_tokens = sum(
-            estimate_tokens(str(msg)) for msg in assembled
-        )
-
-        return IntrospectionSnapshot(
-            session_id=session_id,
-            total_turns=total_turns,
-            summarized_turns=summarized_turns,
-            recent_window_size=recent_window_size,
-            memory_entry_count=memory_entry_count,
-            memory_entries_by_type=memory_entries_by_type,
-            summary_version=summary_version,
-            estimated_context_tokens=estimated_context_tokens,
-            token_budget=None,
-        )

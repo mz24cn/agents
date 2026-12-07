@@ -17,11 +17,7 @@ from unittest.mock import patch
 
 import pytest
 
-from runtime.context_manager import (
-    ContextManager,
-    ConversationTurn,
-    serialize_conversation,
-)
+from runtime.context_manager import ContextManager, ConversationTurn
 from runtime.models import (
     InferenceRequest,
     InferenceResult,
