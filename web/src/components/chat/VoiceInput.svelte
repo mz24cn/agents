@@ -16,6 +16,7 @@
   import { onDestroy } from 'svelte'
   import { t } from '../../lib/i18n.svelte.js'
   import { ASR_HEALTH_PATH, AsrVoiceSession, micBlockReason } from '../../lib/asr-client.js'
+  import { apiFetch } from '../../lib/api.js'
 
   let { disabled = false, onCommit = () => {}, onPartial = () => {}, onError = () => {} } = $props()
 
@@ -68,7 +69,9 @@
 
   async function probeService() {
     try {
-      const resp = await fetch(ASR_HEALTH_PATH, { credentials: 'same-origin' })
+      // 走 apiFetch（FE-07）：健康探测本身总是 200，但站点开了鉴权后未登录时会拿到
+      // 401 —— 此时应当是「先登录再问一次」，而不是把语音输入静默判成不可用。
+      const resp = await apiFetch(ASR_HEALTH_PATH, { credentials: 'same-origin' })
       const data = await resp.json()
       service = data && typeof data === 'object' ? data : { available: false }
       engine = service.engine || ''

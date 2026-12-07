@@ -1,15 +1,17 @@
 <script>
   import { themeState } from '$lib/theme.svelte.js'
   import { t } from '$lib/i18n.svelte.js'
+  import { apiFetch } from '$lib/api.js'
+  import { loadCdnModule, loadCdnScripts } from '$lib/cdn-loader.js'
 
   /**
    * 文档预览组件（PDF / DOCX）
    *
    * CDN 库全部按需动态加载：
-   * - PDF  用 dynamic import() 加载 pdfjs-dist@latest 的 legacy 构建
+   * - PDF  用 dynamic import() 加载固定版本的 pdfjs-dist legacy 构建
    *        （主构建依赖 ES2026 API `Map.prototype.getOrInsertComputed`，
    *         Chrome 140 及以下不支持；legacy 构建带转译 polyfill，兼容旧浏览器）
-   * - DOCX 用 <script> 注入加载 jszip@latest + docx-preview@latest（UMD 全局）
+   * - DOCX 用 <script> 注入加载固定版本的 jszip + docx-preview（UMD 全局）
    *
    * Props:
    * - file: { name, path } 待预览文件
@@ -17,13 +19,13 @@
    */
   let { file = null, url = '' } = $props()
 
-  const PDFJS_BASE = 'https://cdn.jsdelivr.net/npm/pdfjs-dist@latest/legacy/build/'
-  const JSZIP_SRC = 'https://cdn.jsdelivr.net/npm/jszip@latest/dist/jszip.min.js'
-  const DOCX_PREVIEW_SRC = 'https://cdn.jsdelivr.net/npm/docx-preview@latest/dist/docx-preview.min.js'
+  // 版本固定（不是 @latest）：CDN 内容可复现，升级需显式改这三行。
+  const PDFJS_BASE = 'https://cdn.jsdelivr.net/npm/pdfjs-dist@6.5.438/legacy/build/'
+  const JSZIP_SRC = 'https://cdn.jsdelivr.net/npm/jszip@3.10.2/dist/jszip.min.js'
+  const DOCX_PREVIEW_SRC = 'https://cdn.jsdelivr.net/npm/docx-preview@0.4.1/dist/docx-preview.min.js'
 
-  // 模块级缓存：同一会话内 CDN 库只加载一次，重复打开预览不重复下载
-  let pdfjsPromise = null
-  let docxLibsPromise = null
+  // CDN 库的「同一 URL 只加载一次 / 并发去重 / 失败可重试」在 lib/cdn-loader.js：
+  // 重复打开预览不会重复下载，一次网络抖动也不会把这个预览永久钉在错误态。
 
   // loading | ready | error
   let status = $state('loading')
@@ -35,47 +37,23 @@
   let loadSeq = 0
   let redrawToken = 0
 
-  function loadScript(src) {
-    return new Promise((resolve, reject) => {
-      const el = document.createElement('script')
-      el.src = src
-      el.onload = () => resolve()
-      el.onerror = () => {
-        el.remove()
-        reject(new Error(`Failed to load ${src}`))
-      }
-      document.head.appendChild(el)
+
+  function loadPdfjs() {
+    // pdf.js 只有 ESM 产物：远程 dynamic import，prepare 里挂 workerSrc。
+    // 缓存与「失败清掉以便下次重试」由 lib/cdn-loader.js 统一负责。
+    return loadCdnModule(PDFJS_BASE + 'pdf.min.mjs', {
+      prepare: (m) => { m.GlobalWorkerOptions.workerSrc = PDFJS_BASE + 'pdf.worker.min.mjs' },
     })
   }
 
-  function loadPdfjs() {
-    if (!pdfjsPromise) {
-      pdfjsPromise = import(PDFJS_BASE + 'pdf.min.mjs')
-        .then((m) => {
-          m.GlobalWorkerOptions.workerSrc = PDFJS_BASE + 'pdf.worker.min.mjs'
-          return m
-        })
-        .catch((err) => {
-          pdfjsPromise = null // 允许下次重试
-          throw err
-        })
-    }
-    return pdfjsPromise
-  }
-
   function loadDocxLibs() {
-    if (!docxLibsPromise) {
-      docxLibsPromise = (async () => {
-        await loadScript(JSZIP_SRC)
-        await loadScript(DOCX_PREVIEW_SRC)
-        if (!window.docx?.renderAsync) throw new Error('docx-preview unavailable')
-        return window.docx
-      })().catch((err) => {
-        docxLibsPromise = null
-        throw err
+    // jszip 必须先到：docx-preview 在求值时就要 JSZip。两个库的全局就绪判断
+    // （JSZip / docx）与「单次加载 + 并发去重 + 失败可重试」都在 lib/cdn-loader.js。
+    return loadCdnScripts([{ src: JSZIP_SRC, global: 'JSZip' }, { src: DOCX_PREVIEW_SRC, global: 'docx' }])
+      .then((docx) => {
+        if (!docx?.renderAsync) throw new Error('docx-preview unavailable')
+        return docx
       })
-    }
-    return docxLibsPromise
   }
 
   function isPdf(name) {
@@ -113,6 +91,8 @@
       const wrap = document.createElement('div')
       wrap.className = 'doc-pdf-page-wrap'
       wrap.appendChild(canvas)
+      // pdf.js 把 canvas 画进容器，节点不在 Svelte 的 DOM 管理范围内。
+      // eslint-disable-next-line svelte/no-dom-manipulating
       container.appendChild(wrap)
       pdfPages.push({ pageNum: i, viewport, canvas })
       await page.render({ canvasContext: canvas.getContext('2d'), viewport, background: pdfBackground() }).promise
@@ -140,6 +120,8 @@
     const seq = ++loadSeq
     status = 'loading'
     errorMessage = ''
+    // 同上：pdf 页容器整块由 pdf.js 拥有，切文档时直接清空。
+    // eslint-disable-next-line svelte/no-dom-manipulating
     container.innerHTML = ''
     if (pdfDoc) {
       pdfDoc.destroy?.()
@@ -159,7 +141,9 @@
         } else if (isDocx(f.name)) {
           const docx = await loadDocxLibs()
           if (seq !== loadSeq || !container) return
-          const res = await fetch(u)
+          // 取 DOCX 字节走 apiFetch（FE-07）：这是 /v1/workspace/content，未登录时应当
+          // 触发登录重试；PDF 那条更特殊，Range 请求由 pdf.js 自己发，不经这里。
+          const res = await apiFetch(u)
           if (!res.ok) throw new Error(`HTTP ${res.status}`)
           if (seq !== loadSeq || !container) return
           const blob = await res.blob()
