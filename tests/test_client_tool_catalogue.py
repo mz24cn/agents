@@ -26,7 +26,14 @@ from runtime import client_tools as catalogue  # noqa: E402
 from tui import client_tools as tui_tools  # noqa: E402
 
 WEB_MODULE = REPO / "web" / "src" / "lib" / "client-tools.js"
-I18N = REPO / "web" / "src" / "lib" / "i18n.svelte.js"
+# The copy lives in the two plain dictionaries; i18n.svelte.js is only the
+# reactive shell that switches language and composes messages.  Reading the
+# wrong file would make this test blind to the placeholders rather than show
+# them disagreeing.
+I18N_DICTS = (
+    REPO / "web" / "src" / "lib" / "i18n-zh.js",
+    REPO / "web" / "src" / "lib" / "i18n-en.js",
+)
 TOOL_FORM = REPO / "web" / "src" / "components" / "tools" / "ToolForm.svelte"
 
 
@@ -142,7 +149,7 @@ def test_the_form_placeholders_are_the_example():
     separate example block - and a second copy of the schema could drift from
     the one the browser actually sends.
     """
-    source = I18N.read_text(encoding="utf-8")
+    source = "\n".join(path.read_text(encoding="utf-8") for path in I18N_DICTS)
 
     # Chinese and English both carry the schema, and both must say the same
     # tool the browser registers.  The wording is shortened for an empty field,
