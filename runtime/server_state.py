@@ -45,7 +45,7 @@ from runtime.common import (
     estimate_chat_prompt_tokens,
     estimate_message_payload_tokens,
 )
-from runtime.context_manager import ConversationTurn
+from runtime.context_manager import ContextManager, ConversationTurn
 
 logger = logging.getLogger("runtime.server")
 
@@ -2504,15 +2504,6 @@ def get_session_stream_snapshot(session_id: str, after_seq: int = -1) -> dict:
         "latest_seq": latest_seq,
         "frames": [item.copy() for item in frames_snapshot if item["seq"] > effective_after],
     }
-
-
-def subscribe_session_stream(session_id: str, send_fn) -> bool:
-    with _session_stream_lock:
-        stream = _session_streams.get(session_id)
-        if stream is None or stream["done"]:
-            return False
-        stream["subscribers"].append(send_fn)
-        return True
 
 
 def unsubscribe_session_stream(session_id: str, send_fn) -> None:

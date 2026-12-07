@@ -34,8 +34,7 @@ logger = logging.getLogger("runtime.server")
 # ---------------------------------------------------------------------------
 
 
-from runtime.auth_manager import AuthManager, COOKIE_NAME
-from runtime.common import get_system_encoding, SYSTEM_ENCODING
+from runtime.auth_manager import AuthManager
 from runtime.env_manager import EnvManager
 from runtime.remote_env_manager import RemoteEnvManager
 from runtime.session_manager import SessionManager
@@ -45,11 +44,11 @@ from runtime.prompt_template_manager import PromptTemplateManager
 from runtime.agent_manager import AgentManager
 from runtime.registry import ModelRegistry, ToolRegistry
 from runtime.runtime import Runtime
-from runtime.context_manager import ContextManager, ConversationTurn, JournalConflictError
+from runtime.context_manager import ContextManager
 from runtime.selfsigned import generate_self_signed_cert
 
 
-from runtime.common import DATA_DIR as _DATA_DIR, set_request_context, get_request_context, clear_request_context, now_iso as _now_iso, session_timestamp
+from runtime.common import DATA_DIR as _DATA_DIR
 
 
 _MODELS_PATH = os.path.join(_DATA_DIR, "models.json")
@@ -61,50 +60,32 @@ _ENV_PATH = os.path.join(_DATA_DIR, "env.json")
 # 与 env.json 一样只存本地：不参与在线更新（build_delta_tar）和自解压导出。
 _REMOTE_ENVS_PATH = os.path.join(_DATA_DIR, "remote_envs.json")
 _AUTH_PATH = os.path.join(_DATA_DIR, "auth_token.json")
-_AGENTS_DIR = os.path.join(_DATA_DIR, "agents")
+# The agents directory is not a module-level constant here: it is derived from
+# ``_DATA_DIR`` where the AgentManager is built (see RuntimeHTTPServer.__init__),
+# so patching ``_DATA_DIR`` isolates agent files too.
 # https 多证书目录：证书 {domain}.pem + 密钥 {domain}.key（见 _build_ssl_context）
 _CERTS_DIR = os.path.join(_DATA_DIR, "certs")
 
 # ---------------------------------------------------------------------------
 # Module-level state and shared helpers (moved to runtime/server_state.py)
 # ---------------------------------------------------------------------------
-# Re-exported so `from runtime.server import ...` keeps working for
-# runtime/builtin_tools.py and the test-suite (which patches the module-level
-# path constants defined above).
+# Only the names that are actually used are imported here — by this module, or
+# by the consumers named in this list: runtime/builtin_tools_misc.py reaches the
+# terminal helpers through this module, and tests/test_server.py imports
+# merge_stream_messages from it.  The rest of the old blanket re-export had no
+# consumer left (production and tests both go to runtime.server_state directly),
+# and keeping it only suggested that server.py still owned that state.
 from runtime.server_state import (
     _broadcast_session_event,
-    _broadcast_session_status,
-    _cleanup_thread,
-    _load_function_from_file,
-    _session_event_subscribers,
-    _session_state_lock,
-    _session_statuses,
-    _terminal_sessions,
-    _terminal_sessions_lock,
-    _unread_sessions,
     broadcast_compression_event,
-    cleanup_expired_terminal_sessions,
-    enforce_terminal_capacity,
-    get_or_create_terminal,
-    get_terminal_for_session,
-    get_terminal_id_for_session,
-    get_terminal_session,
-    IncrementalConversationPersister,
-    mark_terminal_eof,
-    prune_dead_terminals,
-    reap_terminal_sessions,
+    get_or_create_terminal,  # noqa: F401  (re-export: builtin_tools_misc imports it from here)
+    get_terminal_for_session,  # noqa: F401  (re-export: builtin_tools_misc)
+    merge_stream_messages,  # noqa: F401  (re-export: tests/test_server.py)
     seed_interrupted_status,
     set_inferring_sink,
-    merge_stream_messages,
-    persist_conversation,
-    register_terminal_session,
     set_session_title_provider,
-    terminal_liveness,
-    terminal_snapshot,
-    touch_terminal,
-    unregister_terminal_session,
-    unregister_terminals_for_session,
-    stream_batch_is_protocol_complete,
+    terminal_liveness,  # noqa: F401  (re-export: builtin_tools_misc)
+    touch_terminal,  # noqa: F401  (re-export: builtin_tools_misc)
     transition_session_stream_status,
 )
 
@@ -604,7 +585,12 @@ class RuntimeHTTPServer:
         self._protocol = _DEFAULT_PROTOCOL
         self._bind_host = "127.0.0.1"
         self._prompt_template_manager = PromptTemplateManager()
-        self._agent_manager = AgentManager()
+        # ``agents_dir`` is passed explicitly rather than left to AgentManager's
+        # own default (``AGENTS_RUNTIME_DIR`` / ``~/.agents_runtime``): the
+        # server's data dir is the single source of truth, so the same
+        # ``_DATA_DIR`` patch that isolates models.json / auth_token.json also
+        # isolates agent files.  Production resolves to the same directory.
+        self._agent_manager = AgentManager(agents_dir=_DATA_DIR)
         self._auth_manager = AuthManager(_AUTH_PATH)
         self._server: Optional[HTTPServer] = None
         self._thread: Optional[threading.Thread] = None

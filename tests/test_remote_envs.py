@@ -764,8 +764,7 @@ def server(runtime, tmp_path):
          patch("runtime.server._DATA_DIR", str(tmp_path)), \
          patch("runtime.server._ENV_PATH", str(tmp_path / "env.json")), \
          patch("runtime.server._REMOTE_ENVS_PATH", str(tmp_path / "remote_envs.json")), \
-         patch("runtime.server._AUTH_PATH", str(tmp_path / "auth_token.json")), \
-         patch("runtime.server._AGENTS_DIR", str(tmp_path / "agents")):
+         patch("runtime.server._AUTH_PATH", str(tmp_path / "auth_token.json")):
         srv = RuntimeHTTPServer(runtime)
         srv.start_background(host="127.0.0.1", port=0)
         yield srv
@@ -1661,8 +1660,7 @@ def _real_child_server(tmp_path, name="child_data", workspace=None):
          patch("runtime.server._DATA_DIR", str(child_data)), \
          patch("runtime.server._ENV_PATH", str(child_data / "env.json")), \
          patch("runtime.server._REMOTE_ENVS_PATH", str(child_data / "remote_envs.json")), \
-         patch("runtime.server._AUTH_PATH", str(child_data / "auth_token.json")), \
-         patch("runtime.server._AGENTS_DIR", str(child_data / "agents")):
+         patch("runtime.server._AUTH_PATH", str(child_data / "auth_token.json")):
         child = RuntimeHTTPServer(Runtime(ModelRegistry(), ToolRegistry()))
         child.start_background(host="127.0.0.1", port=0)
     try:

@@ -164,8 +164,7 @@ def _real_server(tmp_path, name="data", workspace=None):
          patch("runtime.server._DATA_DIR", str(data_dir)), \
          patch("runtime.server._ENV_PATH", str(data_dir / "env.json")), \
          patch("runtime.server._REMOTE_ENVS_PATH", str(data_dir / "remote_envs.json")), \
-         patch("runtime.server._AUTH_PATH", str(data_dir / "auth_token.json")), \
-         patch("runtime.server._AGENTS_DIR", str(data_dir / "agents")):
+         patch("runtime.server._AUTH_PATH", str(data_dir / "auth_token.json")):
         srv = RuntimeHTTPServer()
         srv.start_background(host="127.0.0.1", port=0)
     try:
