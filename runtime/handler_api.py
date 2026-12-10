@@ -3598,7 +3598,9 @@ class HandlerApiMixin:
         两份文档、两组成员。合并成员会话的概要+记忆（未生成的用首尾摘录），经
         SUMMARY 模型合成；model/agent/tool 取成员众数，而 environment/workspace
         由用户选中的节点强制覆盖（节点优先于众数）。结果写入
-        DATA_DIR/workspace_docs/<key>.json。
+        DATA_DIR/workspace_docs/<key>.json，**响应回读为实时视图**（与 GET 同一
+        信封：``doc.found``/``doc.target``/``doc.stale``…）—— 只有视图带 target，
+        里面是登记表解析出的可路由 ``environment_id``。
         """
         from runtime import workspace_store
         session_manager = self.server.session_manager  # type: ignore[attr-defined]
@@ -3607,7 +3609,7 @@ class HandlerApiMixin:
             return
         environment, workspace = self._workspace_identity_from_body(body)
         try:
-            doc = workspace_store.summarize_workspace(session_manager, environment, workspace)
+            workspace_store.summarize_workspace(session_manager, environment, workspace)
         except ValueError as exc:
             self._send_json_error(400, str(exc))
             return
@@ -3616,7 +3618,13 @@ class HandlerApiMixin:
                            workspace_store.normalize_key(environment, workspace), exc)
             self._send_json_error(500, "Failed to summarize workspace")
             return
-        self._send_json_response(200, {"status": "success", "doc": doc})
+        # 回读**实时视图**（与 GET 同一信封）而不是刚落盘的文档：只有视图带 ``target``
+        # （节点强制身份 + 登记表里可路由的 environment_id）。"发起新会话"会在同一次点击
+        # 里先补生成聚合再拿身份，只回文档就会让调用方以为缺字段=环境注销，把仍在登记表
+        # 里的远端环境报成「已不在登记表里」。
+        view = workspace_store.get_workspace_doc(session_manager, environment, workspace)
+        self._send_json_response(200, {"status": "success", "doc": view,
+                                       "target": view["target"]})
 
     def _handle_workspace_get(self) -> None:
         """GET /v1/sessions/workspaces?environment=…&workspace=… — 工作区聚合视图。

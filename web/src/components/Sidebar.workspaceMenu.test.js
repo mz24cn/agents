@@ -317,6 +317,72 @@ describe('工作区目录节点右键菜单', () => {
     expect(workspaceSessionRequest.config.remote_env_id).toBe('http://srv2:8080')
   })
 
+  it('远端节点 + 这次点击里才生成聚合：summarize 只回落盘文档时不得把在用环境判成失效', async () => {
+    // 后端 POST summarize 返回的是落盘文档本身，没有 GET 那层 target 信封（旧服务端
+    // 进程未重启时就是这个形状）。首次生成 / 成员漂移（stale）都要在这一跳里重新生成，
+    // 此时若因为"缺 target"就丢掉节点的环境 id，就会出现「明明注册在表里、却报
+    // 执行环境已不在登记表里」。
+    api.sessions.workspaceDoc.mockResolvedValueOnce({
+      found: false, stale: false, summary: '', memory: '', config: {},
+      target: {
+        workspace_key: 'srv2:8080||/data/alpha', environment: 'srv2:8080',
+        environment_id: 'http://srv2:8080', workspace: '/data/alpha',
+        environment_exists: true, forced: true,
+      },
+      session_ids: ['s9'], session_count: 1,
+    })
+    api.sessions.summarizeWorkspace.mockResolvedValueOnce({
+      doc: {
+        workspace_key: 'srv2:8080||/data/alpha', environment: 'srv2:8080',
+        workspace: '/data/alpha', summary: '新概要', memory: '新记忆',
+        config: { model_id: 'm1', workspace: '/data/alpha', remote_env_id: 'http://srv2:8080' },
+      },
+    })
+    await mountSidebarWorkspace(VALID_ENV_TREE)
+    await expandNode('2/1')
+    const items = await openMenu('2/1/3')
+    items[1].click()
+    await drain(20)
+    expect(api.sessions.summarizeWorkspace).toHaveBeenCalledWith('srv2:8080||/data/alpha')
+    const status = document.querySelector('.label-action-status.error')
+    expect(status, '不该报环境失效').toBeFalsy()
+    expect(workspaceSessionRequest.token, '新会话应当发起').toBe(1)
+    expect(workspaceSessionRequest.summary).toBe('新概要')
+    expect(workspaceSessionRequest.workspaceKey).toBe('srv2:8080||/data/alpha')
+    expect(workspaceSessionRequest.config.workspace).toBe('/data/alpha')
+    expect(workspaceSessionRequest.config.remote_env_id).toBe('http://srv2:8080')
+    expect(window.location.hash).toBe('#/chat')
+  })
+
+  it('同上，落盘文档里也没有 remote_env_id/workspace：退回节点身份，而不是当成 local', async () => {
+    api.sessions.workspaceDoc.mockResolvedValueOnce({
+      found: true, stale: true, summary: '旧概要', memory: '', config: {},
+      target: {
+        workspace_key: 'srv2:8080||/data/alpha', environment: 'srv2:8080',
+        environment_id: 'http://srv2:8080', workspace: '/data/alpha',
+        environment_exists: true, forced: true,
+      },
+      session_ids: ['s9'], session_count: 1,
+    })
+    api.sessions.summarizeWorkspace.mockResolvedValueOnce({
+      doc: {
+        workspace_key: 'srv2:8080||/data/alpha', environment: 'srv2:8080',
+        workspace: '', summary: 'S', memory: 'M',
+        config: { model_id: 'm1', workspace: '', remote_env_id: '' },
+      },
+    })
+    await mountSidebarWorkspace(VALID_ENV_TREE)
+    await expandNode('2/1')
+    const items = await openMenu('2/1/3')
+    items[1].click()
+    await drain(20)
+    const status = document.querySelector('.label-action-status.error')
+    expect(status, '不该报环境失效').toBeFalsy()
+    expect(workspaceSessionRequest.token).toBe(1)
+    expect(workspaceSessionRequest.config.remote_env_id).toBe('http://srv2:8080')
+    expect(workspaceSessionRequest.config.workspace).toBe('/data/alpha')
+  })
+
   it('成员已变化（stale）：先重新生成，不把缺口当完整上下文', async () => {
     api.sessions.workspaceDoc.mockResolvedValueOnce({
       found: true, stale: true, summary: '旧概要', memory: '旧记忆',

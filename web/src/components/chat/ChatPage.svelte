@@ -912,6 +912,11 @@
   // 与 systemPromptOrigin（标签来源）各走各的通道：它只写进 workspace_origin，
   // 不参与 labels / source_labels；只在创建会话那一次请求带上。
   let workspaceOriginKey = $state('')
+  // 草稿（还没有 sessionId）这次被**指名**的工作区目录：rememberSessionWorkspace 记不到
+  // 草稿头上（sessionId 为 null 直接 return），于是挂载时的 /v1/env 刷新会认为"没人选过
+  // 工作区"，把目录顶回母端 AGENTS_WORKSPACE —— 顶栏那条 📁 消失，首条消息还会把母端默认
+  // 目录写进 meta.workspace。工作区/标签节点「发起新会话」正是靠这个目录落地身份的。
+  let draftWorkspace = ''
 
   // 工作区文件管理器面板状态
   let workspacePanelOpen = $state(false)
@@ -1122,8 +1127,15 @@
         // 指示器显示的是默认值、journal 里记录的却是会话的工作区，两个数据源
         // 一旦分叉，撤销时就会拿默认目录去解析会话的文件。
         const remembered = sessionId ? sessionWorkspace(sessionId) : ''
-        if (!resolvePanelRemoteEnv(sessionId) && !remembered) {
+        // 草稿没有 rememberSessionWorkspace 可依，但它也可能被节点指名（工作区目录节点 /
+        // 标签节点的「发起新会话」）：这条目录与母端默认目录不是一条，就不能被顶掉。
+        const drafted = sessionId ? '' : draftWorkspace
+        if (!resolvePanelRemoteEnv(sessionId) && !remembered && !drafted) {
           workspacePath = envMap.AGENTS_WORKSPACE
+        } else if (drafted && workspacePath !== drafted) {
+          // 挂载时的这次刷新与「发起新会话」effect 同时起跑：谁后落地谁说话，那就让
+          // 节点指名的目录最后落地 —— 否则顶栏的 📁 会消失，首条消息还会跑错目录。
+          workspacePath = drafted
         }
       }
     } catch (err) {
@@ -1133,6 +1145,9 @@
 
   function handleWorkspaceChange(path) {
     workspacePath = path
+    // 草稿（还没有 sessionId）记不进 rememberSessionWorkspace，就记在 draftWorkspace 上：
+    // 否则下一次 /v1/env 刷新会认为"没人选过工作区"，把它顶回默认目录。
+    if (!sessionId) draftWorkspace = path || ''
     if (sessionId) rememberSessionMeta(sessionId, { workspace: path || '', hasWorkspace: !!path })
     // 用户手选的工作区也要记进会话：否则 env 刷新（fetchWorkspacePath）会把它
     // 冲回默认工作区，下一轮消息的 meta.workspace 就不是用户选的那个了。
@@ -2463,6 +2478,8 @@
     systemPromptOrigin = ''
     // 工作区来源同理：不带 workspace_origin，新会话就按当前环境/工作区正常建档
     workspaceOriginKey = ''
+    // 上一份草稿被节点指名的目录也不带走：新会话默认按当前环境/工作区起
+    draftWorkspace = ''
     // 新会话默认本地执行（决策：会话级绑定不跨会话继承）
     selectedRemoteEnvId = ''
     clearRemoteBinding()

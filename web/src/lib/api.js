@@ -576,6 +576,8 @@ export const sessions = {
   // workspace_store.py）。同一路径在两个环境下是两份文档、两组成员，不会串。
   // 返回 ``{found, target, session_ids, stale, summary, memory, config}``：target 是
   // 节点强制身份（environment_id / environment_exists），config 只补 model/agent/tool。
+  // 两个接口回的是**同一份实时视图**：summarize 也回读视图，因为"发起新会话"会在这次
+  // 点击里先补生成聚合再拿身份 —— 只回落盘文档就没有 target，在用环境会被误判注销。
   summarizeWorkspace: (workspaceKey) => request('POST', '/v1/sessions/workspaces/summarize', { workspace_key: workspaceKey }),
   workspaceDoc:  (workspaceKey) => request('GET', `/v1/sessions/workspaces?workspace_key=${encodeURIComponent(workspaceKey)}`),
   regenerateSummary: (sessionId) => request('POST',   `/v1/sessions/${encodeURIComponent(sessionId)}/regenerate-summary`),

@@ -344,3 +344,40 @@ def test_workspace_routes_registered_and_validate(server, tmp_path, monkeypatch)
                          {"environment": "http://9.9.9.9:1", "workspace": "/w/never"})
     assert status == 400, body
     assert "workspace" in body["error"].lower() or "会话" in body["error"]
+
+
+def test_summarize_answers_with_the_live_view_target(server, tmp_path, monkeypatch):
+    """POST summarize 的回执与 GET 同一信封：``doc.target`` 带可路由的 environment_id。
+
+    "发起新会话"在同一次点击里先补生成聚合、再拿节点身份（首次生成 / 成员漂移都是这条
+    路）。只回落盘文档就没有 target，调用方会把"缺字段"当成"环境已注销"，于是仍在
+    remote_envs.json 登记表里的远端环境被误报成「已不在登记表里」。
+    """
+    monkeypatch.setattr(workspace_store, "workspace_docs_dir",
+                        lambda: str(tmp_path / "workspace_docs"))
+    chats = tmp_path / "chat_data"          # server fixture 把 _DATA_DIR 指向 tmp_path
+    for sid, remote in (("s_local_1", ""), ("s_remote_1", REMOTE_ENV)):
+        d = chats / sid
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "conversation.json").write_text(
+            json.dumps(_conversation(sid, LOCAL_WS, remote), ensure_ascii=False),
+            "utf-8")
+    (chats / "tree.json").write_text(json.dumps(_tree_doc(), ensure_ascii=False),
+                                     "utf-8")
+    # 登记表在 chats_dir 的父目录：解析得到 id 才算这个环境仍可路由
+    (tmp_path / "remote_envs.json").write_text(json.dumps(
+        {"envs": [{"id": REMOTE_ENV, "url": REMOTE_ENV, "name": "Win"}]}), "utf-8")
+
+    status, body = _post(server, "/v1/sessions/workspaces/summarize",
+                         {"workspace_key": REMOTE_KEY})
+    assert status == 200, body
+    doc = body["doc"]
+    assert doc["found"] is True
+    assert doc["target"] == body["target"]
+    assert doc["target"]["workspace_key"] == REMOTE_KEY
+    assert doc["target"]["environment"] == "10.0.0.1:8080"
+    assert doc["target"]["environment_id"] == REMOTE_ENV   # 路由用原始 remote_env
+    assert doc["target"]["environment_exists"] is True
+    assert doc["target"]["forced"] is True
+    assert doc["config"]["remote_env_id"] == REMOTE_ENV
+    assert doc["session_ids"] == ["s_remote_1"]

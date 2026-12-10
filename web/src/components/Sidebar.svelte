@@ -19,6 +19,7 @@
     moveRowToHead,
     keepLocalRow,
     normalizeEnvironment,
+    parseWorkspaceKey,
     workspaceDirectoryKey,
     workspaceEnvironmentOf,
   } from '$lib/session-mount.js'
@@ -1669,14 +1670,31 @@
           return
         }
       }
-      const target = doc.target || {}
-      const workspaceKey = String(target.workspace_key || m.key)
+      // 聚合信封有两副面孔：GET 回的是**实时视图**（带 target = 节点强制身份）；服务端
+      // 进程没重启时 POST summarize 回的还是旧形状的落盘文档（只有 workspace_key /
+      // environment / workspace / config）。首次生成、成员漂移（stale）都正好要在"这次
+      // 点击里"重新生成，最容易拿到的就是后者 —— 缺 target 不等于环境失效：按文档自身 +
+      // 节点身份补齐，绝不把在用的环境 id 与工作区抹成空（那会让 ChatPage 把仍在登记表里
+      // 的环境报成「已不在登记表里」）。
+      const target = doc.target || null
+      const parsedKey = parseWorkspaceKey(target?.workspace_key || doc.workspace_key || m.key)
+      const workspaceKey = parsedKey?.key || String(m.key)
+      const envKey = String(target?.environment || parsedKey?.environment || m.env || 'local')
+      const forcedWorkspace = target ? String(target.workspace ?? '')
+        : String(parsedKey?.workspace || doc.workspace || '')
+      // 环境 id：有 target 时它是权威（空串 = 登记表里已注销）；没有 target 才退回
+      // 文档众数 config / 节点从登记表解析出的 id。
+      const envId = target ? String(target.environment_id || '')
+        : String(doc.config?.remote_env_id || m.envId || '')
       // 强制目标：ChatPage 按节点的环境与工作区绑定草稿，聚合众数只补 model/agent/tool
-      const config = { ...(doc.config || {}), workspace: target.workspace ?? '' }
-      if (target.environment_id) config.remote_env_id = target.environment_id
+      const config = { ...(doc.config || {}), workspace: forcedWorkspace }
+      if (envId) config.remote_env_id = envId
       else delete config.remote_env_id
-      if (target.environment_exists === false && target.environment && target.environment !== 'local') {
-        setLabelStatus(t('workspaceEnvInvalid', { env: target.environment }), true)
+      // 「环境失效」只在确实解析不出可路由 id 时说；宁可这一次不发起，也不静默降级到本地。
+      const envDead = envKey !== 'local' && !envId &&
+        (target ? target.environment_exists === false : m.envIdKnown)
+      if (envDead) {
+        setLabelStatus(t('workspaceEnvInvalid', { env: envKey }), true)
         return
       }
       workspaceSessionRequest.workspaceKey = workspaceKey
