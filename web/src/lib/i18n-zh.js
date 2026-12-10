@@ -24,6 +24,12 @@ export default {
     // ThemeToggle
     toggleTheme: '切换主题',
 
+    // 完成提示音（SetupPage 顶栏的铃声按钮：一轮任务结束时的那一声）
+    soundModeTip: '任务完成提示音',
+    soundModeOff: '不响',
+    soundModeBackground: '仅本页在后台时响',
+    soundModeAlways: '总是响',
+
     // ConfirmDialog
     cancel: '取消',
     confirm: '确认',

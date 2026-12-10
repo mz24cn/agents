@@ -39,6 +39,13 @@
     settleCompressionEntries,
   } from '../../lib/compression-status.js'
   import { t } from '../../lib/i18n.svelte.js'
+  import {
+    CHIME_FAILURE,
+    CHIME_SUCCESS,
+    chimeForStatus,
+    createTaskEndAnnouncer,
+    preloadChimes,
+  } from '../../lib/completion-sound.js'
   import { forkContextWarning } from '../../lib/session-fork.js'
   import { navigate } from '../../lib/router.svelte.js'
   import { sessionRestore, sessionDownload, newSessionCreated, sessionDeleted, sessionForked, currentSession, newSessionRequest, terminalOpen, openSessionLogDir, awaitingUserAnswer, labelSessionRequest, workspaceSessionRequest } from '../../lib/session-state.svelte.js'
@@ -203,6 +210,10 @@
   let directlyConsumedSessions = new Set()
   let directStreamLastSeq = new Map()
   let backendStreamingSessions = new Set()
+  // 一轮推理收尾时的一声铃。判决来自后端广播的会话状态（成功 / 出错 / 软暂停）；
+  // 本页读到的那条流只知道自己读完了，它报的那一次是事件通道缺席时的兜底 ——
+  // 见 lib/completion-sound.js。
+  const taskChime = createTaskEndAnnouncer()
   // One frame channel per tab makes watching a running inference almost free, so
   // a session this page believes is streaming must always have a delivery path --
   // the run itself does not depend on one. If the channel entry of a
@@ -403,6 +414,9 @@
     // resume the frames of a still-running inference.
     if (sessionStreamSubscriptions[sid] && isSessionStreamWatched(sid)) return
     if (handoff) directlyConsumedSessions.delete(sid)
+    // Watching a running session is this tab knowing a round is going; watching
+    // an idle one is not -- opening a finished session must not chime.
+    if (backendStreamingSessions.has(sid)) taskChime.started(sid)
     const keyRef = { key: sid }
     const aIdxRef = { value: -1, groupMode: false, groupMap: {} }
     const frameBatcher = createStreamFrameBatcher((msg) => {
@@ -1418,6 +1432,9 @@
       sessionStore[keyRef.key] = { messages: [], isStreaming: false, collapsedGroups: new Set() }
     }
     sessionStore[keyRef.key].isStreaming = true
+    // This tab is starting the round, under whatever key the session has until
+    // the backend names it (``__new__`` for a brand-new session).
+    taskChime.started(keyRef.key)
     // Force scroll to bottom when user sends a new message
     shouldScrollToBottom = true
 
@@ -1493,6 +1510,7 @@
 
     // 当后端分配了真正的 session_id 时，将 store 数据从临时 key 迁移过去
     function migrateKey(newKey) {
+      taskChime.retarget(keyRef.key, newKey)
       keyRef.key = migrateSessionStoreKey(keyRef.key, newKey)
     }
 
@@ -1960,6 +1978,10 @@
   }
 
   function onStreamDone(keyRef) {
+    // This tab's own stream read to its end. That says nothing about what the
+    // round decided, so the report waits out the grace window for the status
+    // event that carries the verdict, and only chimes as "done" if none turns up.
+    taskChime.ended(keyRef.key, CHIME_SUCCESS)
     const store = sessionStore[keyRef.key]
     if (store) {
       store.isStreaming = false
@@ -2083,6 +2105,9 @@
     }
     if (store) store.isStreaming = false
     errorMsg = err?.message || t('streamError')
+    // A stream that died before the session ever got an id leaves nothing to
+    // follow: no status event can turn up for a session that was never named.
+    taskChime.ended(keyRef.key, CHIME_FAILURE)
   }
 
   function applyRevokeSuccess(timestamp) {
@@ -2720,6 +2745,9 @@
   // flag, which lets the user continue interacting.
   let _unsubscribeSessionEvents = null
   onMount(() => {
+    // 铃声要趁页面还看得见时取好：隐藏/被遮挡的页面不会去加载媒体，否则最小化
+    // 窗口里结束的那一轮要等窗口恢复才出声——正是提示音想避免的那一下延迟。
+    preloadChimes()
     fetchWorkspacePath()
     loadRemoteEnvs()
     // 页面隐藏（关闭/刷新/切后台）时，同步落盘 3 秒延迟窗口内尚未写入的草稿
@@ -2739,6 +2767,9 @@
             if (!s) continue
             if (status === 'streaming') {
               s.isStreaming = true
+              // A run this page only just learned about (a reconnect mid-round):
+              // without this its ending would be a stranger's, unheard.
+              taskChime.started(sid)
               subscribeToExistingSession(sid)
             } else if (status === 'paused' || snapshot.ended.includes(sid)) {
               // Its frames are on disk; a streaming flag or a compression marker
@@ -2746,6 +2777,10 @@
               // running, so both come off.
               s.isStreaming = false
               settleCompressionEntriesIn(s)
+              // The snapshot says a run this tab was watching is over but not how
+              // it ended, and the events that would have said so are gone: settle
+              // quietly rather than guess a verdict nobody reported.
+              taskChime.ended(sid, null, { authoritative: true })
             }
           }
           backendStreamingSessions = snapshot.streaming
@@ -2757,6 +2792,7 @@
             backendStreamingSessions.add(sid)
             markPaused(sid, false)
             markPauseRequested(sid, false)
+            taskChime.started(sid)
           } else if (data.status === 'paused') {
             // Soft-pause settled: the generation is over (its SSE closed with
             // [DONE]); the session rests in a resumable state.
@@ -2766,12 +2802,22 @@
             directlyConsumedSessions.delete(sid)
             directStreamLastSeq.delete(sid)
             if (s) settleCompressionEntriesIn(s)
+            // An ending the user asked for: silent, and it settles any stream
+            // report still waiting on this verdict.
+            taskChime.ended(sid, null, { authoritative: true, status: data.status })
           } else if (data.status.startsWith('done_')) {
             backendStreamingSessions.delete(sid)
             markPaused(sid, false)
             markPauseRequested(sid, false)
             directlyConsumedSessions.delete(sid)
             directStreamLastSeq.delete(sid)
+            // The verdict this round ended on: success, error, or an interruption
+            // that is neither. A status can be re-broadcast for a session that is
+            // already sitting in it (a late subscriber, an overlapping handoff),
+            // and that is not a second ending.
+            taskChime.ended(sid, chimeForStatus(data.status), {
+              authoritative: true, status: data.status,
+            })
             // 生成结束：还挂着"正在压缩"的标记说明那一对事件断在了半路（流被
             // 撕开、页面错过帧），必须收掉；真实记录在 conversation.json 里，
             // 下次打开会话会按原位置还原。
@@ -2797,6 +2843,8 @@
   onDestroy(() => {
     window.removeEventListener('pagehide', flushDraftNow)
     setStreamReconcileHook(null)
+    // A fallback chime the page is no longer around to hear.
+    taskChime.cancelPending()
     // SPA 路由离开聊天页时也落盘草稿，再次进入聊天页可还原
     flushDraftNow()
     if (_unsubscribeSessionEvents) {

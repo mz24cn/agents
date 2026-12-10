@@ -16,6 +16,23 @@
   import PromptForm from '../prompts/PromptForm.svelte'
   import AgentForm from '../agents/AgentForm.svelte'
   import { mcpServers } from '../../lib/api.js'
+  import { SOUND_MODES, readSoundMode, writeSoundMode } from '../../lib/completion-sound.js'
+
+  // 任务完成提示音：铃声是 web/public 下的静态文件（/success.mp3、/failure.mp3），
+  // 和 /logo.svg 一样由静态服务直接发出，没有后端接口；这一排按钮里的一个决定它
+  // 什么时候响，选择记在本机。
+  const SOUND_MODE_GLYPH = { off: '🔕', background: '🔔', always: '📢' }
+  const SOUND_MODE_LABEL_KEY = {
+    off: 'soundModeOff',
+    background: 'soundModeBackground',
+    always: 'soundModeAlways',
+  }
+  let soundMode = $state(readSoundMode())
+
+  function cycleSoundMode() {
+    const at = SOUND_MODES.indexOf(soundMode)
+    soundMode = writeSoundMode(SOUND_MODES[(at + 1) % SOUND_MODES.length])
+  }
 
   const SORT_TIME_DESC_STORAGE_KEY = 'setup_sort_by_time_desc'
 
@@ -319,6 +336,11 @@
         {/each}
       </div>
       <div class="setup-header-actions">
+        <button
+          class="setup-lang-btn"
+          onclick={cycleSoundMode}
+          title={`${t('soundModeTip')}: ${t(SOUND_MODE_LABEL_KEY[soundMode])}`}
+        >{SOUND_MODE_GLYPH[soundMode]}</button>
         <button
           class="sort-time-btn"
           class:active={sortByTimeDesc}

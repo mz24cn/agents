@@ -26,6 +26,12 @@ export default {
     // ThemeToggle
     toggleTheme: 'Toggle theme',
 
+    // Completion chime (SetupPage top-bar bell: the sound one finished round ends with)
+    soundModeTip: 'Completion chime',
+    soundModeOff: 'Off',
+    soundModeBackground: 'Only when this tab is in the background',
+    soundModeAlways: 'Always',
+
     // ConfirmDialog
     cancel: 'Cancel',
     confirm: 'Confirm',
