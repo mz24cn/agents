@@ -21,6 +21,10 @@ export default {
     nav_setup: '设置',
     nav_auth: '授权',
 
+    // SetupPage 顶栏「给我点 Star」链接
+    starRepoTip: '如果您觉得不错，给我点一个星星吧！',
+    starRepoAria: 'GitHub 仓库',
+
     // ThemeToggle
     toggleTheme: '切换主题',
 

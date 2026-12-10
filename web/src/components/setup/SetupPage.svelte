@@ -334,6 +334,14 @@
             {/each}
           </div>
         {/each}
+        <a
+          class="star-link"
+          href="https://github.com/mz24cn/agents"
+          target="_blank"
+          rel="noopener noreferrer"
+          title={t('starRepoTip')}
+          aria-label={t('starRepoAria')}
+        >⭐</a>
       </div>
       <div class="setup-header-actions">
         <button
@@ -591,6 +599,23 @@
   }
   .tab-group:has(.tab-btn.active) {
     border-color: var(--primary);
+  }
+  /* 顶栏「给我点 Star」：纯文字链接，不带按钮框。
+     字号取 .tab-btn 的 0.88rem —— ⭐ 要和「🔐 授权」里的 emoji 图标一样大；
+     水平方向不留 padding，间距就交给 .tabs 的 gap（8px），与其他 tab 组之间一致。 */
+  .star-link {
+    align-self: center;
+    display: inline-flex;
+    align-items: center;
+    font-size: 0.88rem;
+    line-height: 1;
+    text-decoration: none;
+    opacity: 0.85;
+    transition: opacity 0.15s, transform 0.15s;
+  }
+  .star-link:hover {
+    opacity: 1;
+    transform: scale(1.18);
   }
   .setup-content {
     flex: 1;

@@ -23,6 +23,10 @@ export default {
     nav_setup: 'Settings',
     nav_auth: 'Auth',
 
+    // SetupPage top-bar "give us a Star" link
+    starRepoTip: 'If you find this useful, please give us a star!',
+    starRepoAria: 'GitHub repository',
+
     // ThemeToggle
     toggleTheme: 'Toggle theme',
 
