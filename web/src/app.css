@@ -13,6 +13,9 @@
   --warning: #e67e22;
   /* 暂停会话的列表标记色（区别于 streaming 的橙色） */
   --paused: #c9971c;
+  /* 模型「上次使用」列里故障打点的颜色（该端点上次请求失败且重发无法修复，正在
+     故障冷却里，标签请求会先走同组其它模型）：棕色，刻意不与 --warning 的橙色混色 */
+  --model-fault: #8b5a2b;
 }
 
 :root[data-theme="dark"] {
@@ -28,6 +31,8 @@
   --success: #68d391;
   --warning: #f0a050;
   --paused: #e8c14d;
+  /* 深色主题下的模型故障冷却色（同上：棕色，区别于橙色的“有请求在跑”） */
+  --model-fault: #b07b4f;
 }
 
 /* ===== Base Styles ===== */

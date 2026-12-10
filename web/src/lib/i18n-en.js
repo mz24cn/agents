@@ -600,7 +600,20 @@ export default {
     copyModel: 'Copy',
     copyModelIdHint: ' (copied from {id})',
     // Explains why a whole row is greyed out (its labels contain "disabled")
-    modelDisabledRowHint: 'Labeled "disabled": this model is practically unusable (visual hint only; edit/copy/delete still work)',
+    modelDisabledRowHint: 'Labeled "disabled": a label request never chooses it (name its model_id to use it anyway); edit/copy/delete still work',
+    // Setup model list, "last used" column: when this endpoint last ran a request
+    // through this service. The stamps live in memory only, so they start over on
+    // restart, and they only ever describe this service's own traffic -- the
+    // endpoint may be serving other callers too.
+    modelLastUsedHeader: 'Last used',
+    modelLastUsedHint: 'When this endpoint last ran a request here (this process only; reset on restart)',
+    // The newest stamp is an unrecoverable failure and the endpoint is still on
+    // its failover cooldown, so a label request goes to its group siblings first.
+    modelFaultCellHint: 'Last request failed with something a retry cannot fix: label requests go to the other models in its group until the cooldown ends',
+    justNow: 'just now',
+    minutesAgo: '{n} min ago',
+    hoursAgo: '{n} h ago',
+    daysAgo: '{n} d ago',
 
     // PromptForm
     editTemplate: 'Edit Template',

@@ -596,7 +596,17 @@ export default {
     copyModel: '复制',
     copyModelIdHint: '（复制自 {id}）',
     // 标签含 disabled 的整行置灰时，鼠标悬停解释"为什么这行是灰的"
-    modelDisabledRowHint: '标签含 disabled：该模型实际不可用（仅示意，编辑/复制/删除仍可用）',
+    modelDisabledRowHint: '标签含 disabled：标签请求不会选中它（显式指名 model_id 仍可用）；编辑/复制/删除仍可用',
+    // Setup 模型列表「上次使用」列：该端点最近一次被本服务用来跑请求的时间。打点只存
+    // 在内存里，重启即清零；它只描述本服务自己的流量——端点可能还在服务别的调用者。
+    modelLastUsedHeader: '上次使用',
+    modelLastUsedHint: '该端点最近一次在本服务跑请求的时间（仅本进程记忆，重启清零）',
+    // 较新的一次打点是「重发也改变不了」的失败，且该端点仍在故障冷却里：标签请求会先走同组其它模型。
+    modelFaultCellHint: '上次请求失败且重发无法修复：冷却期内标签请求会走同组其它模型',
+    justNow: '刚刚',
+    minutesAgo: '{n} 分钟前',
+    hoursAgo: '{n} 小时前',
+    daysAgo: '{n} 天前',
 
     // PromptForm
     editTemplate: '编辑模板',

@@ -63,6 +63,29 @@
     return (model?.labels ?? []).some((label) => String(label).trim().toLowerCase() === DISABLED_LABEL)
   }
 
+  // 「上次使用」列：后端为每个端点记两个内存打点 —— 被选中跑请求的时间、以及上次
+  // 出现「重发也改变不了」的失败的时间（重启清零，且只反映本服务自己的流量：端点可能
+  // 还在服务别的调用者）。列显示较新的一次；较新那次是故障且该端点仍在故障冷却里时标成
+  // 故障色 —— 那正是标签请求会先走同组其它模型的时段。
+  function relativeTime(ts) {
+    const seconds = Math.max(0, Date.now() / 1000 - ts)
+    if (seconds < 60) return t('justNow')
+    if (seconds < 3600) return t('minutesAgo', { n: Math.floor(seconds / 60) })
+    if (seconds < 86400) return t('hoursAgo', { n: Math.floor(seconds / 3600) })
+    return t('daysAgo', { n: Math.floor(seconds / 86400) })
+  }
+
+  function lastUsedInfo(model) {
+    const usedAt = Number(model?.last_used_at) || 0
+    const failureAt = Number(model?.last_failure_at) || 0
+    if (!usedAt && !failureAt) return null
+    const failureIsNewer = failureAt > usedAt
+    return {
+      text: relativeTime(failureIsNewer ? failureAt : usedAt),
+      fault: failureIsNewer && !!model?.cooling,
+    }
+  }
+
   function handleDeleteCancel() { deleteTarget = null }
 
   let mounted = $state(false)
@@ -87,12 +110,13 @@
     {:else if modelList.length > 0}
       <table>
         <colgroup>
-          <col style="width:15%" />
-          <col style="width:12%" />
-          <col style="width:28%" />
-          <col style="width:8%" />
-          <col style="width:18%" />
-          <col style="width:19%" />
+          <col style="width:14%" />
+          <col style="width:11%" />
+          <col style="width:24%" />
+          <col style="width:7%" />
+          <col style="width:17%" />
+          <col style="width:10%" />
+          <col style="width:17%" />
         </colgroup>
         <thead>
           <tr>
@@ -101,18 +125,25 @@
             <th>{t('apiBaseHeader')}</th>
             <th>{t('protocolHeader')}</th>
             <th>{t('labels')}</th>
+            <th title={t('modelLastUsedHint')}>{t('modelLastUsedHeader')}</th>
             <th>{t('actions')}</th>
           </tr>
         </thead>
         <tbody>
           {#each modelList as m (m.model_id)}
             {@const disabledRow = isDisabledModel(m)}
+            {@const lastUsed = lastUsedInfo(m)}
             <tr class:disabled-row={disabledRow} title={disabledRow ? t('modelDisabledRowHint') : undefined}>
               <td class="nowrap">{m.model_id}</td>
               <td class="nowrap">{m.model_name}</td>
               <td class="ellipsis">{m.api_base}</td>
               <td class="nowrap">{m.api_protocol}</td>
               <td class="labels-cell"><div class="labels-wrap">{#each m.labels ?? [] as label}<span class="label-tag">{label}</span>{/each}</div></td>
+              <td class="nowrap last-used-cell">
+                {#if lastUsed}
+                  <span class:fault={lastUsed.fault} title={lastUsed.fault ? t('modelFaultCellHint') : undefined}>{#if lastUsed.fault}⚠ {/if}{lastUsed.text}</span>
+                {/if}
+              </td>
               <td class="nowrap actions-cell">
                 <span class="btn-group">
                   <button class="btn btn-sm" onclick={() => handleEditClick(m)}>{t('edit')}</button>
@@ -163,6 +194,12 @@
   .ellipsis { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .btn-group { display: inline-flex; gap: 8px; }
   .labels-wrap { display: flex; flex-wrap: wrap; gap: 4px; }
+
+  /* 「上次使用」列（见脚本里的 lastUsedInfo）：次要色 —— 它是历史，不是当前状态。
+     只有较新的一次打点是故障、且该端点仍在故障冷却里时，才换成故障棕并加 ⚠：那正是
+     标签请求会先走同组其它模型的时段。 */
+  .last-used-cell { color: var(--text-secondary); }
+  .last-used-cell .fault { color: var(--model-fault); }
 
   /* 标签含 "disabled" 的行（见脚本里的 isDisabledModel）：整行置灰，示意这个模型实际
      调不通。置灰只作用在内容单元格上 —— .actions-cell 不参与，所以编辑/复制/删除的颜色
