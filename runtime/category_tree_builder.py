@@ -298,11 +298,16 @@ def make_summary_llm(session_manager):
         from runtime.models import InferenceRequest, Message
 
         model_id = os.environ.get("SUMMARY_MODEL_ID", "summary") or "summary"
-        if registry is not None:
-            config = registry.get(model_id)
-            if config is None:
-                raise RuntimeError(f"SUMMARY_MODEL_ID={model_id!r} not found in model registry")
-            model_id = config.model_id
+        if registry is not None and registry.get(model_id) is None:
+            raise RuntimeError(f"SUMMARY_MODEL_ID={model_id!r} not found in model registry")
+        # The label goes into the request unresolved, on purpose.  Resolving it
+        # here (registry.get -> one model_id) would pin a single endpoint and step
+        # around the pool: a summary model benched for a failure the endpoint
+        # cannot fix by resending would have nowhere to fail over to, and this
+        # traffic would stop counting in the pool's ranking at all.  Letting the
+        # label through means Runtime.infer chooses the pool member, stamps it as
+        # used, and benches it on the way back if it fails that way.  The
+        # registry.get above is only an existence check -- it records nothing.
         result = infer_fn(InferenceRequest(
             model_id=model_id,
             messages=[Message(role="user", content=prompt)],

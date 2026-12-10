@@ -184,6 +184,15 @@ class ModelConfig:
             inside a running inference tool loop: once a round's prompt +
             completion tokens reach 90 % of this value the session is
             compressed before the next round.  0 disables that check.
+        last_used_at: Wall-clock timestamp of the last time this endpoint was
+            picked for a request, or 0.0 when it has not been used in this
+            process.  A model that was just used sits last in its pool's
+            ranking for ``MODEL_CLUSTER_USE_COOLDOWN`` -- which is how a label
+            spreads its requests over the pool.  Never persisted.
+        last_failure_at: Wall-clock timestamp of the last model-side failure a
+            resend could not repair, or 0.0 when this endpoint has not failed
+            like that in this process.  Drives the failover cooldown and the
+            fault marker in the model list; never persisted.
         created_at: ISO 8601 timestamp when this config was first created.
         last_modified: ISO 8601 timestamp of the last modification.
     """
@@ -196,6 +205,12 @@ class ModelConfig:
     generate_params: dict = field(default_factory=dict)
     labels: list = field(default_factory=list)
     max_context: int = 0
+    # Runtime state, not configuration: excluded from to_dict()/from_dict() so
+    # models.json and every payload built from it stay free of it.  Both are
+    # one-sided stamps -- written when something happens, never handed back --
+    # so nothing can leak and there is nothing to reclaim.
+    last_used_at: float = 0.0
+    last_failure_at: float = 0.0
     created_at: str = ""
     last_modified: str = ""
 

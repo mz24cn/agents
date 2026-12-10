@@ -152,6 +152,9 @@ class HandlerApiMixin:
 
         Query params:
             from_disk (bool): If true, reload from disk before listing.
+
+        Each entry also carries the runtime stamps of that endpoint
+        (``last_used_at`` / ``last_failure_at`` / ``cooling``).
         """
         runtime = self._get_runtime()
         if self._get_query_param('from_disk') == 'true':
@@ -159,7 +162,14 @@ class HandlerApiMixin:
             if path and os.path.isfile(path):
                 runtime._model_registry.load(path)
         models = runtime._model_registry.list_all()
-        data = [m.to_dict() for m in models]
+        # The runtime stamps are deliberately not part of to_dict() (that is what
+        # models.json stores), so they are merged in here: the model list shows
+        # when an endpoint last ran and when it last failed unrecoverably, which
+        # is how the ranking decisions become visible at all.
+        data = [
+            {**m.to_dict(), **runtime._model_registry.cluster_stats(m)}
+            for m in models
+        ]
         self._send_json_response(200, {"models": data})
 
     def _handle_probe_models(self) -> None:

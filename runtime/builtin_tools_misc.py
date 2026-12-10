@@ -1365,11 +1365,14 @@ def _make_read_image_fn(runtime):
                 vlm_model.model_id,
             )
 
-        # 非流式推理，使用 "read-image" 模型
-        result = runtime.infer(InferenceRequest(
+        # 非流式推理，使用 "read-image" 模型  (Runtime.infer picks whichever
+        # endpoint answers the "read-image" label and stamps it as used, so this
+        # helper has nothing to clean up afterwards)
+        image_request = InferenceRequest(
             model_id="read-image",
             messages=[user_message],
-        ))
+        )
+        result = runtime.infer(image_request)
 
         if not result.success:
             if result.error_code == "MODEL_NOT_FOUND":

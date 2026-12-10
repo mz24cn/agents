@@ -49,6 +49,7 @@ from runtime.models import (
     InferenceRequest,
     InferenceResult,
     Message,
+    ModelConfig,
     TokenStat,
     ToolConfig,
 )
@@ -287,6 +288,64 @@ def _is_retryable_model_error(exc: BaseException, body: str = "") -> bool:
     # failure with no reason named, so it gets the same backoff replay a dead
     # socket gets.  MODEL_API_MAX_RETRIES bounds the cost of being wrong.
     return True
+
+
+def _get_cluster_per_round() -> bool:
+    """``MODEL_CLUSTER_PER_ROUND`` -- does each model round pick its own endpoint?
+
+    On (the default) every model round of a streaming rollout asks its label's
+    pool again just before it sends, so one rollout can run across several
+    endpoints.  Off, the endpoint picked when the rollout starts keeps all of it.
+
+    Worth a knob because the two sides are concrete and opposite.  Staying put is
+    what a provider's prompt cache is worth: the conversation prefix is cached on
+    the endpoint that produced it, so switching means the next round pays for the
+    whole prompt again.  Moving is worth a rollout that spreads over the pool
+    instead of occupying one endpoint for its full length, and a pool member's
+    context window measured against the request actually being sent -- a tool
+    loop at round 20 is far bigger than at round 1, and the pre-loop pick could
+    only ever see the small one.
+    """
+    return os.environ.get("MODEL_CLUSTER_PER_ROUND", "1").strip().lower() not in (
+        "0", "false", "off", "no",
+    )
+
+
+def _get_cluster_failovers() -> int:
+    """``MODEL_CLUSTER_FAILOVER`` -- how many times one model round may move to
+    another member of its label's pool.
+
+    This is where a multi-endpoint label pays for itself.  Without it a pool only
+    spreads load: an endpoint that answers with a reason a resend cannot change
+    (a 401, a 429 "insufficient balance", an unknown model name) still ends the
+    session, although a sibling would have taken the request.  With it the round
+    is replayed on a sibling -- the failed endpoint has been benched, and this
+    round additionally refuses to ask it again (``select(exclude_ids=...)``).
+
+    Bounded per round because the alternative is a loop: the pool itself bounds
+    the number of siblings, and a rollout whose every member fails should end
+    with the last endpoint's error rather than with silence.  ``0`` restores the
+    old behaviour of failing the round on the first unusable answer.
+    """
+    try:
+        return max(0, int(os.environ.get("MODEL_CLUSTER_FAILOVER", "2")))
+    except ValueError:
+        return 2
+
+
+def _cluster_prompt_messages(request: InferenceRequest) -> list:
+    """The message list a model choice is measured against.
+
+    Only used for the one question selection asks of it -- "could this model's
+    context window hold this prompt at all" -- so the ``text`` shortcut counts as
+    its single message and an empty answer simply skips that check.  It is not
+    the prompt that gets sent (that is normalised later, per model).
+    """
+    if request.messages:
+        return list(request.messages)
+    if request.text is not None:
+        return [Message(role="user", content=request.text)]
+    return []
 
 
 def _wait_model_retry(attempt: int, cancel_event: Optional[object] = None) -> bool:
@@ -1305,6 +1364,204 @@ class Runtime:
             )
         return out if out is not None else messages
 
+    def _read_image_callable(self):
+        """The built-in read_image tool's callable, or None when unavailable."""
+        if self._tool_registry is None:
+            return None
+        return self._tool_registry.get_callable("read_image")
+
+    def _vision_fallback_available(self) -> bool:
+        """Can attached images be transcribed for a model that cannot see them?
+
+        A model without the ``vlm`` label still gets the content of an image when
+        :meth:`_apply_vlm_image_fallback` can run read_image on it, so a label
+        pool of text-only endpoints is not disqualified by an attachment as long
+        as that bridge exists.  Model selection asks this with the same
+        condition the fallback itself uses (see the tool lookup there); the
+        read-image *model* may still be missing, in which case the fallback
+        reports that rather than selection guessing about it.
+        """
+        return self._read_image_callable() is not None
+
+    def _cluster_round_pick(
+        self,
+        request: InferenceRequest,
+        model_config: ModelConfig,
+        inference_model_config: ModelConfig,
+        messages: list,
+        round_index: int,
+        exclude_ids: frozenset = frozenset(),
+    ) -> tuple[ModelConfig, ModelConfig]:
+        """The endpoint that sends *this* round of a streaming rollout.
+
+        The first round keeps whatever was picked before the loop started: that
+        pick is what got the rollout going, and asking again for the same request
+        would stamp a second endpoint for nothing.  Every later round asks the
+        pool again with the request as it now stands, which means two things the
+        pre-loop pick could not do -- a pool member's window is measured against
+        the prompt actually about to be sent, and a rollout walks across its
+        label's pool instead of sitting on one endpoint for its whole length.
+        ``MODEL_CLUSTER_PER_ROUND=0`` switches that off and pins the rollout to
+        one endpoint, which is what a provider's prompt cache prefers.
+
+        ``exclude_ids`` carries the members this round has already asked, so a
+        re-pick cannot land back on one of them.
+
+        Two things are deliberately *not* decided here:
+
+        * A pinned model (``model_config_override``) is never re-picked.  Naming
+          an endpoint is an explicit instruction -- the same reason selection
+          rule 1 refuses to filter a directly named model.
+        * What a round's *failure* means is :meth:`_cluster_failover_pick`'s
+          business, not this method's.  This one only asks, while the rollout is
+          healthy, which member is best placed to carry the next round.
+        """
+        if (
+            request.model_config_override is not None
+            or round_index == 0
+            or not _get_cluster_per_round()
+        ):
+            return model_config, inference_model_config
+        picked = self._model_registry.select(
+            request.model_id,
+            prompt_messages=messages,
+            vision_fallback_available=self._vision_fallback_available(),
+            exclude_ids=exclude_ids,
+        )
+        if picked is None or picked is model_config:
+            return model_config, inference_model_config
+        if not self._cluster_swap_allowed(model_config, picked, round_index):
+            return model_config, inference_model_config
+        _logger.info(
+            "cluster: round %d of '%s' moves '%s' -> '%s' | messages=%d",
+            round_index, request.model_id, model_config.model_id,
+            picked.model_id, len(messages),
+        )
+        return picked, picked.resolved_for_inference()
+
+    @staticmethod
+    def _cluster_swap_allowed(
+        model_config: ModelConfig, picked: ModelConfig, round_index: int,
+    ) -> bool:
+        """Can a running rollout be handed to this pool member at all?
+
+        Not when it speaks a different ``api_protocol``: the adapter -- and with
+        it how this rollout's messages are encoded -- was chosen when the rollout
+        started, not per round, so the request in hand was built by the adapter
+        the incumbent's config named.  (Selection itself still lets such a
+        sibling take a fresh request, and it takes this rollout's *next* request
+        once this one ends.)
+        """
+        if picked.api_protocol == model_config.api_protocol:
+            return True
+        _logger.debug(
+            "cluster: round %d stays on '%s' -- '%s' would change the "
+            "api_protocol (%s -> %s) mid-rollout",
+            round_index, model_config.model_id, picked.model_id,
+            model_config.api_protocol, picked.api_protocol,
+        )
+        return False
+
+    def _cluster_round_failover(
+        self,
+        request: InferenceRequest,
+        tried_ids: frozenset,
+        failovers: int,
+    ) -> bool:
+        """Whether this round still has a move left, before asking for one.
+
+        A cheap guard for failure paths that are about to build their error: it
+        answers "is there any point asking the pool?" without touching the pool.
+        No for a caller that pinned one endpoint for this request, no before the
+        round has actually asked anyone, and no once the round has spent its
+        ``MODEL_CLUSTER_FAILOVER`` moves.  It does not promise a sibling is
+        available -- that part is the pool's call, and
+        :meth:`_cluster_failover_pick` makes it.
+        """
+        if request.model_config_override is not None or not _get_cluster_failovers():
+            return False
+        if not tried_ids:
+            return False
+        return failovers < _get_cluster_failovers()
+
+    def _cluster_failover_pick(
+        self,
+        request: InferenceRequest,
+        model_config: ModelConfig,
+        inference_model_config: ModelConfig,
+        messages: list,
+        round_index: int,
+        tried_ids: frozenset,
+        why: str,
+        bench: bool = False,
+    ) -> Optional[tuple[ModelConfig, ModelConfig]]:
+        """Replay a model round that its endpoint could not answer, elsewhere.
+
+        A label naming several endpoints is supposed to mean that one endpoint's
+        problem is not the session's problem.  Before this, that was only ever
+        load sharing: an endpoint that answered with a reason a resend cannot
+        change -- ``is_fatal_model_error``: a 401, a 429 whose body says
+        "insufficient balance", a model name it does not have -- ended the
+        generation, though a sibling would have taken the request happily.
+
+        What makes the replay safe is what the round left behind: a round that
+        died at its connection left nothing, and a round whose stream died partway
+        is replayable too because this loop runs a round's tool calls only after
+        its stream ended normally -- the same argument the local re-roll of a
+        mid-stream death already rests on, and the discard marker frame is emitted
+        for it here as well.  A round that was cut short by a timeout is the
+        exception: the endpoint may still be working, so handing it on pays for
+        the same request twice.
+
+        Which is to say the replay covers the ways a round comes back with nothing
+        usable -- a refused or fatal HTTP answer, a connection that was never
+        made, a 200 that produced no output at all, text whose tool-call markup
+        leaked into the channel this client reads, and a stream that died halfway.
+        It does not cover a round the endpoint answered in a way the caller simply
+        did not like: that is an answer, and the conversation keeps it.
+
+        The endpoint that failed is excluded outright rather than merely benched.
+        A bench is a judgement about future requests and depends on
+        ``MODEL_CLUSTER_COOLDOWN`` being non-zero; this round knows a nearer fact
+        -- it has already asked that one, and the answer was this.
+
+        Returns:
+            The (registry config, resolved config) pair to run the round with, or
+            None when there is nobody left to ask; the caller then reports the
+            failure the way it always did.
+
+        Args:
+            bench: Whether the endpoint that just failed should also be benched,
+                which future requests then steer around.  Only for failures that
+                say something about the endpoint itself: a 401 or an
+                out-of-balance 429 says so on its face, and three sends of pure
+                silence says so by weight of evidence.  A round whose text came
+                back in a shape this client cannot use is often a property of the
+                prompt rather than of the endpoint, so those callers pass False
+                and let the next request re-evaluate it.
+        """
+        if request.model_config_override is not None or not _get_cluster_failovers():
+            return None
+        if bench:
+            self._model_registry.mark_failure(model_config)
+        picked = self._model_registry.select(
+            request.model_id,
+            prompt_messages=messages,
+            vision_fallback_available=self._vision_fallback_available(),
+            exclude_ids=tried_ids,
+        )
+        if picked is None or picked is model_config:
+            return None
+        if not self._cluster_swap_allowed(model_config, picked, round_index):
+            return None
+        _logger.warning(
+            "cluster: round %d of '%s' got %s from '%s'; replaying it on '%s' | "
+            "asked=%s messages=%d",
+            round_index, request.model_id, why, model_config.model_id,
+            picked.model_id, ",".join(sorted(tried_ids)), len(messages),
+        )
+        return picked, picked.resolved_for_inference()
+
     def _apply_vlm_image_fallback(self, model_config, messages: list) -> list:
         """Transcribe attached images into text when the model cannot see them.
 
@@ -1340,9 +1597,7 @@ class Runtime:
                 "(read-image model is probably missing the 'vlm' label)"
             )
             return messages
-        read_image_fn = None
-        if self._tool_registry is not None:
-            read_image_fn = self._tool_registry.get_callable("read_image")
+        read_image_fn = self._read_image_callable()
         if read_image_fn is None:
             _logger.warning("vlm fallback skipped: read_image tool is not registered")
             return messages
@@ -1461,9 +1716,21 @@ class Runtime:
             ``True`` and ``client_tool_calls`` lists the pending calls.
         """
         # 1. Get model config
+        # A label may name several endpoints, so this is a choice and not a
+        # lookup: ModelRegistry.select picks the pool member best placed to take
+        # the request (see its docstring) and stamps it as used.  There is
+        # nothing to hand back at the end of the round, which is why the helpers
+        # that call infer -- session titles, label summaries and memories,
+        # context compression, skill steps -- need no cleanup of their own.  An
+        # override is a ready-made endpoint and is nobody's pool member, so it
+        # stays outside the choice.
         model_config = request.model_config_override
         if model_config is None:
-            model_config = self._model_registry.get(request.model_id)
+            model_config = self._model_registry.select(
+                request.model_id,
+                prompt_messages=_cluster_prompt_messages(request),
+                vision_fallback_available=self._vision_fallback_available(),
+            )
         if model_config is None:
             return InferenceResult(
                 success=False,
@@ -1473,6 +1740,21 @@ class Runtime:
         # Resolve endpoint placeholders only for the live inference request.
         # The registry/override object retains its original placeholder text.
         inference_model_config = model_config.resolved_for_inference()
+        # Counts the rounds that have already asked the pool for themselves; the
+        # pick above is round 0's, so the first round of the loop below does not
+        # ask twice for the same request (see _cluster_round_pick).
+        cluster_round = 0
+        # Which pool members the current round has already asked, and how many
+        # times it has moved (see _cluster_failover_pick).  Per round rather than
+        # per rollout: a sibling that could not answer three rounds ago may well
+        # be fine again now.  (A frozenset joined with ``.union()`` rather than
+        # ``|``: the 3.7 syntax gate reads ``x | {…}`` as a set literal.)
+        cluster_tried: frozenset = frozenset()
+        cluster_failovers = 0
+        # Set when a round is being replayed on another member of its label's
+        # pool: that replay keeps the endpoint chosen at the failure site instead
+        # of asking the pool again, and keeps the round counter where it was.
+        cluster_replay_pending = False
 
         # 2. Get tool configs
         # request.tools 携带现成的 ToolConfig（远程代理工具：母端定义 +
@@ -1529,6 +1811,24 @@ class Runtime:
 
             # Repair legacy/interrupted tool-call history before serialization.
             messages = _ensure_tool_call_results(messages)
+            if cluster_replay_pending:
+                # This iteration replays the round that just failed over.  The
+                # sibling was chosen at the failure site, so the pool is not
+                # asked again and the round counter stays where it was.
+                cluster_replay_pending = False
+            else:
+                # Which endpoint sends this round: the pick above covered the
+                # first one, every later round asks the pool again with the
+                # request as it now stands (see _cluster_round_pick;
+                # MODEL_CLUSTER_PER_ROUND=0 keeps the rollout on the endpoint it
+                # started with).
+                model_config, inference_model_config = self._cluster_round_pick(
+                    request, model_config, inference_model_config, messages,
+                    cluster_round, cluster_tried,
+                )
+                cluster_round += 1
+                cluster_tried = frozenset({model_config.model_id})
+                cluster_failovers = 0
             request_messages = _prepare_reasoning_for_tool_rounds(messages, model_config)
             url, headers, body_bytes = protocol.build_request(
                 config=inference_model_config,
@@ -1571,6 +1871,14 @@ class Runtime:
                         "infer HTTP error | url=%s code=%s reason=%s body=%s",
                         url, exc.code, exc.reason, error_body[:2000],
                     )
+                    # The one failure class that benches a model: the endpoint
+                    # named a reason replaying the request cannot change
+                    # (is_fatal_model_error), which is exactly what
+                    # _is_retryable_model_error refuses to replay.  A size
+                    # rejection is not in that class -- the remedy is a smaller
+                    # context, not another endpoint.
+                    if is_fatal_model_error(error_body, exc.code):
+                        self._model_registry.mark_failure(model_config)
                     # This entry point has no session context to compress, so it
                     # cannot repair the request -- but a size rejection is still
                     # worth reading.  Folding the endpoint's count (and the window
@@ -1588,6 +1896,27 @@ class Runtime:
                             window=int(getattr(model_config, "max_context", 0) or 0),
                             origin="infer",
                         )
+                    # A label names a pool, and this is where that is worth
+                    # something rather than only spreading load: the endpoint
+                    # that just named a reason a resend cannot change has been
+                    # benched, so the pool's next member -- which this round has
+                    # not asked -- can take the very same request.  Nothing of
+                    # this round reached the caller (no response ever arrived) and
+                    # no tool ran, so replaying it cannot duplicate anything.
+                    if self._cluster_round_failover(
+                        request, cluster_tried, cluster_failovers
+                    ):
+                        switched = self._cluster_failover_pick(
+                            request, model_config, inference_model_config,
+                            messages, cluster_round, cluster_tried,
+                            f"HTTP {exc.code}: {exc.reason}",
+                        )
+                        if switched is not None:
+                            model_config, inference_model_config = switched
+                            cluster_tried = cluster_tried.union((model_config.model_id,))
+                            cluster_failovers += 1
+                            cluster_replay_pending = True
+                            break
                     failure = f"HTTP {exc.code}: {exc.reason}"
                     # Same policy as the streaming path: a model-side failure says
                     # how many sends it cost, and that count sits next to the status
@@ -1636,6 +1965,28 @@ class Runtime:
                             ),
                             error_code="TIMEOUT",
                         )
+                    # Not a timeout: this endpoint is not answering at all (a
+                    # refused connection, an unresolvable host, a socket closed
+                    # before the handshake).  That says nothing about the rest of
+                    # its label's pool, and the round has produced nothing worth
+                    # keeping, so a member this round has not asked gets the
+                    # chance.  A timeout is deliberately excluded: a slow endpoint
+                    # may still be working on the request, and replaying it
+                    # elsewhere pays for that request twice.
+                    if self._cluster_round_failover(
+                        request, cluster_tried, cluster_failovers
+                    ):
+                        switched = self._cluster_failover_pick(
+                            request, model_config, inference_model_config,
+                            messages, cluster_round, cluster_tried,
+                            f"a connection error ({reason})",
+                        )
+                        if switched is not None:
+                            model_config, inference_model_config = switched
+                            cluster_tried = cluster_tried.union((model_config.model_id,))
+                            cluster_failovers += 1
+                            cluster_replay_pending = True
+                            break
                     return InferenceResult(
                         success=False,
                         messages=messages,
@@ -1651,6 +2002,28 @@ class Runtime:
                         )
                         _wait_model_retry(attempt + 1)
                         continue
+                    if is_fatal_model_error(str(exc)):
+                        # Same class as the HTTP branch above: a reason a resend
+                        # cannot change benches the endpoint instead of replaying
+                        # it.
+                        self._model_registry.mark_failure(model_config)
+                    # A provider that answers in a shape nobody can parse is not
+                    # necessarily a pool's opinion: the request never became an
+                    # answer, so a sibling this round has not asked may return one.
+                    if self._cluster_round_failover(
+                        request, cluster_tried, cluster_failovers
+                    ):
+                        switched = self._cluster_failover_pick(
+                            request, model_config, inference_model_config,
+                            messages, cluster_round, cluster_tried,
+                            f"a request failure ({exc})",
+                        )
+                        if switched is not None:
+                            model_config, inference_model_config = switched
+                            cluster_tried = cluster_tried.union((model_config.model_id,))
+                            cluster_failovers += 1
+                            cluster_replay_pending = True
+                            break
                     return InferenceResult(
                         success=False,
                         messages=messages,
@@ -1660,12 +2033,37 @@ class Runtime:
                         ),
                         error_code="REQUEST_ERROR",
                     )
+            if cluster_replay_pending:
+                # The round is being replayed on another member of its pool: there
+                # is no response here to time or parse.
+                continue
             net_ms = (time.monotonic() - round_start) * 1000
 
             # Parse response
             try:
                 response_messages, round_token_stat = protocol.parse_response(response_data, stream=False)
             except Exception as exc:
+                # The endpoint answered, but in a shape this client cannot read --
+                # which is a model-side failure, not something a resend to the same
+                # place is likely to fix.  Nothing of the round was kept, so a
+                # member this round has not asked may still answer it.  Not
+                # benched: an unreadable shape is often a property of the prompt
+                # and protocol pair rather than evidence the endpoint is down.
+                if self._cluster_round_failover(
+                    request, cluster_tried, cluster_failovers
+                ):
+                    switched = self._cluster_failover_pick(
+                        request, model_config, inference_model_config,
+                        messages, cluster_round, cluster_tried,
+                        f"a response this client could not parse ({exc})",
+                    )
+                    if switched is not None:
+                        model_config, inference_model_config = switched
+                        cluster_tried = cluster_tried.union((model_config.model_id,))
+                        cluster_failovers += 1
+                        cluster_replay_pending = True
+                        round_reroll_count = 0
+                        continue
                 return InferenceResult(
                     success=False,
                     messages=messages,
@@ -1689,6 +2087,25 @@ class Runtime:
                     )
                     _wait_model_retry(round_reroll_count)
                     continue
+                if self._cluster_round_failover(
+                    request, cluster_tried, cluster_failovers
+                ):
+                    # Three sends of silence is a model-side failure of the same
+                    # class as a refused connection, and nothing of it executed,
+                    # so a sibling this round has not asked may answer it.
+                    switched = self._cluster_failover_pick(
+                        request, model_config, inference_model_config,
+                        messages, cluster_round, cluster_tried,
+                        "an empty response (no output at all)",
+                        bench=True,
+                    )
+                    if switched is not None:
+                        model_config, inference_model_config = switched
+                        cluster_tried = cluster_tried.union((model_config.model_id,))
+                        cluster_failovers += 1
+                        cluster_replay_pending = True
+                        round_reroll_count = 0
+                        continue
                 return InferenceResult(
                     success=False,
                     messages=messages,
@@ -1722,6 +2139,27 @@ class Runtime:
                     "url=%s attempts=%d",
                     url, round_reroll_count + 1,
                 )
+                if self._cluster_round_failover(
+                    request, cluster_tried, cluster_failovers
+                ):
+                    # Before accepting a round that carries no answer, let a
+                    # sibling try it: another endpoint's chat template may put
+                    # the tool call where this client can read it.
+                    switched = self._cluster_failover_pick(
+                        request, model_config, inference_model_config,
+                        messages, cluster_round, cluster_tried,
+                        "no answer (tool-call markup leaked into text)",
+                    )
+                    if switched is not None:
+                        model_config, inference_model_config = switched
+                        cluster_tried = cluster_tried.union((model_config.model_id,))
+                        cluster_failovers += 1
+                        cluster_replay_pending = True
+                        round_reroll_count = 0
+                        continue
+                    # Nothing left to ask: keep the response, as before siblings
+                    # existed, rather than turning an unusable answer into no
+                    # answer at all.
             round_reroll_count = 0
 
             total_prompt += round_token_stat.prompt_tokens
@@ -3203,7 +3641,9 @@ class Runtime:
                 # Format the prompt with prev_result
                 prompt = prompt_template.replace("{prev_result}", prev_result)
 
-                # Create an inference request and call self.infer()
+                # Create an inference request and call self.infer()  (the model
+                # choice this makes stamps the endpoint it picked; there is
+                # nothing for this step to clean up afterwards).
                 inference_request = InferenceRequest(
                     model_id=model_id,
                     text=prompt,
@@ -3719,9 +4159,18 @@ class Runtime:
             Message objects incrementally.
         """
         # 1. Setup (same as infer)
+        # Same choice as in infer: a label may name several endpoints, and the
+        # one that takes this request gets stamped as used.  Nothing is reserved
+        # for the duration of the rollout, so no caller -- not the HTTP handler's
+        # cleanup, not a group-chat turn, not a sub-agent tool -- has to remember
+        # to hand anything back when the stream ends.
         model_config = request.model_config_override
         if model_config is None:
-            model_config = self._model_registry.get(request.model_id)
+            model_config = self._model_registry.select(
+                request.model_id,
+                prompt_messages=_cluster_prompt_messages(request),
+                vision_fallback_available=self._vision_fallback_available(),
+            )
         if model_config is None:
             yield Message(role="assistant", timestamp=_now_iso(),
                           content=f"Error: Model '{request.model_id}' not found")
@@ -3729,6 +4178,21 @@ class Runtime:
         # Resolve endpoint placeholders only for the live inference request.
         # The registry/override object retains its original placeholder text.
         inference_model_config = model_config.resolved_for_inference()
+        # Counts the rounds that have already asked the pool for themselves; the
+        # pick above is round 0's, so the first round of the loop below does not
+        # ask twice for the same request (see _cluster_round_pick).
+        cluster_round = 0
+        # Which pool members the current round has already asked, and how many
+        # times it has moved (see _cluster_failover_pick).  Per round rather than
+        # per rollout: a sibling that could not answer three rounds ago may well
+        # be fine again now.  (A frozenset joined with ``.union()`` rather than
+        # ``|``: the 3.7 syntax gate reads ``x | {…}`` as a set literal.)
+        cluster_tried: frozenset = frozenset()
+        cluster_failovers = 0
+        # Set when a round is being replayed on another member of its label's
+        # pool: that replay keeps the endpoint chosen at the failure site instead
+        # of asking the pool again, and keeps the round counter where it was.
+        cluster_replay_pending = False
 
         # request.tools 携带现成的 ToolConfig（远程代理工具：母端定义 +
         # 子端转发 callable）时直接使用；否则按 ID 查母端 registry。
@@ -3849,6 +4313,26 @@ class Runtime:
             messages = self._drop_stale_image_payloads(messages)
 
             messages = _ensure_tool_call_results(messages)
+            if cluster_replay_pending:
+                # This iteration replays the round that just failed over.  The
+                # sibling was chosen at the failure site, so the pool is not
+                # asked again and the round counter stays where it was.
+                cluster_replay_pending = False
+            else:
+                # Which endpoint sends this round: the pick above covered the
+                # first one, every later round asks the pool again with the
+                # request as it now stands -- the context guard, the reasoning
+                # shaping and the request encoding below all follow that choice,
+                # so a pool member's window is measured against the prompt
+                # actually being sent and not the smaller one the rollout started
+                # with.
+                model_config, inference_model_config = self._cluster_round_pick(
+                    request, model_config, inference_model_config, messages,
+                    cluster_round, cluster_tried,
+                )
+                cluster_round += 1
+                cluster_tried = frozenset({model_config.model_id})
+                cluster_failovers = 0
             # Last line of defence on context size.  Everything that can join
             # the request after the post-round compression has joined by now:
             # this round's tool results, a user message injected at a pause
@@ -3957,6 +4441,14 @@ class Runtime:
                         round_retry_count == 0
                         and is_fatal_model_error(error_body or detail, exc.code)
                     )
+                    if fatal_reason:
+                        # Bench this endpoint: the next label request goes to a
+                        # pool sibling while the cooldown runs
+                        # (ModelRegistry.mark_failure / MODEL_CLUSTER_COOLDOWN).
+                        # Only a reason a resend cannot change does this; a 429,
+                        # a 5xx or a dead socket stays a retryable failure and
+                        # leaves the model in rotation.
+                        self._model_registry.mark_failure(model_config)
                     if not fatal_reason:
                         detail += _model_attempts_note(round_retry_count + 1)
                     if error_body:
@@ -4044,6 +4536,32 @@ class Runtime:
                             if note.startswith("Error: "):
                                 note = note[len("Error: "):]
                             detail = f"{detail}\n{note}"
+                    # This is where a label naming several endpoints is worth
+                    # more than load sharing.  Nothing of this round reached the
+                    # caller -- it died at its connection, before a single token
+                    # was accepted and before any tool ran -- so the same messages
+                    # can be put to a member this round has not asked: the one
+                    # that just answered with a reason a resend cannot change was
+                    # benched above, and this replay excludes it outright as well
+                    # (a bench depends on MODEL_CLUSTER_COOLDOWN being non-zero;
+                    # this round knows the nearer fact that it already asked).
+                    if self._cluster_round_failover(
+                        request, cluster_tried, cluster_failovers
+                    ):
+                        switched = self._cluster_failover_pick(
+                            request, model_config, inference_model_config,
+                            messages, cluster_round, cluster_tried,
+                            f"HTTP {exc.code}: {exc.reason}",
+                        )
+                        if switched is not None:
+                            model_config, inference_model_config = switched
+                            cluster_tried = cluster_tried.union((model_config.model_id,))
+                            cluster_failovers += 1
+                            cluster_replay_pending = True
+                            # The new endpoint gets its own transport-retry
+                            # budget; the one that just failed spent its own.
+                            round_retry_count = 0
+                            continue
                     yield Message(role="assistant", timestamp=_now_iso(), content=f"Error: {detail}")
                 elif _is_timeout_error(exc):
                     _logger.error("infer_stream timeout | url=%s timeout=%ss", url, effective_timeout)
@@ -4062,6 +4580,27 @@ class Runtime:
                 else:
                     reason = getattr(exc, "reason", exc)
                     _logger.error("infer_stream connection error | url=%s err=%s", url, reason)
+                    # Not a timeout, so nothing is being computed on the other
+                    # end of a socket that is refusing, unresolvable or gone: a
+                    # member of this label's pool that the round has not asked may
+                    # answer.  Timeouts above are deliberately not handed on -- a
+                    # slow endpoint may still be working, and asking a second one
+                    # pays for the same request twice.
+                    if self._cluster_round_failover(
+                        request, cluster_tried, cluster_failovers
+                    ):
+                        switched = self._cluster_failover_pick(
+                            request, model_config, inference_model_config,
+                            messages, cluster_round, cluster_tried,
+                            f"a connection error ({reason})",
+                        )
+                        if switched is not None:
+                            model_config, inference_model_config = switched
+                            cluster_tried = cluster_tried.union((model_config.model_id,))
+                            cluster_failovers += 1
+                            cluster_replay_pending = True
+                            round_retry_count = 0
+                            continue
                     yield Message(
                         role="assistant",
                         timestamp=_now_iso(),
@@ -4425,6 +4964,12 @@ class Runtime:
                                       content="Error: user interrupted.")
                         return
                     continue
+                if is_fatal_model_error(str(exc)):
+                    # The stream died on an endpoint that named a reason a resend
+                    # cannot change: bench it, as in the connection-phase branch
+                    # above.  Every other way a stream dies (dead socket, timeout,
+                    # half-parsed payload) stays retryable and in rotation.
+                    self._model_registry.mark_failure(model_config)
                 if no_model_output and _is_timeout_error(exc):
                     _logger.error(
                         "infer_stream stream died before first output after "
@@ -4447,6 +4992,44 @@ class Runtime:
                         round_retry_count, url, tool_round, exc,
                         _timeout_diagnostics(guard_now),
                     )
+                    # The last way this round can still be saved.  A stream that
+                    # died is re-rolled on this same endpoint above as long as
+                    # retry budget is left, so reaching here means the endpoint
+                    # had its chances; a member this round has not asked is the
+                    # remaining option, and the discard marker frame makes the
+                    # replay safe the way it makes the local re-roll safe (a
+                    # round's tool calls run only after its stream ended
+                    # normally).  Timeouts stay excluded, as they do in the
+                    # connection phase: an endpoint that is slow may still be
+                    # working, and asking a second one pays for the request
+                    # twice.
+                    if (
+                        not _is_timeout_error(exc)
+                        and self._cluster_round_failover(
+                            request, cluster_tried, cluster_failovers
+                        )
+                    ):
+                        switched = self._cluster_failover_pick(
+                            request, model_config, inference_model_config,
+                            messages, cluster_round, cluster_tried,
+                            f"a stream failure ({exc})",
+                        )
+                        if switched is not None:
+                            model_config, inference_model_config = switched
+                            cluster_tried = cluster_tried.union((model_config.model_id,))
+                            cluster_failovers += 1
+                            cluster_replay_pending = True
+                            # The new endpoint gets its own transport-retry
+                            # budget; the one that just failed spent its own.
+                            round_retry_count = 0
+                            if not no_model_output:
+                                yield Message(
+                                    role="assistant",
+                                    timestamp=_now_iso(),
+                                    content="",
+                                    discard_stream_output=True,
+                                )
+                            continue
                     yield Message(role="assistant", timestamp=_now_iso(),
                                   content=f"Error: stream parse: {exc}"
                                   + _model_attempts_note(round_retry_count + 1))
@@ -4522,6 +5105,32 @@ class Runtime:
                     "infer_stream empty response after retries | url=%s attempts=%d",
                     url, round_retry_count + 1,
                 )
+                if self._cluster_round_failover(
+                    request, cluster_tried, cluster_failovers
+                ):
+                    # Three sends of silence from this endpoint, and the round
+                    # never emitted a token, so replaying it duplicates nothing.
+                    # Bench it as well: an endpoint that answers 200 with an
+                    # empty body is not answering, and the pool should stop
+                    # paying for it on later requests too.
+                    switched = self._cluster_failover_pick(
+                        request, model_config, inference_model_config,
+                        messages, cluster_round, cluster_tried,
+                        "an empty response (no output at all)",
+                        bench=True,
+                    )
+                    if switched is not None:
+                        model_config, inference_model_config = switched
+                        cluster_tried = cluster_tried.union((model_config.model_id,))
+                        cluster_failovers += 1
+                        cluster_replay_pending = True
+                        # The sibling gets its own send budget for this round.
+                        round_retry_count = 0
+                        # No discard frame is needed here the way the re-roll
+                        # path emits one: first_token_time is None means the
+                        # stream carried no thinking, no content and no tool
+                        # call, so there is nothing to undo in the caller.
+                        continue
                 yield Message(
                     role="assistant",
                     timestamp=_now_iso(),
@@ -4576,6 +5185,39 @@ class Runtime:
                     "keeping its output | url=%s content=%r",
                     round_retry_count, url, full_content[:200],
                 )
+                if self._cluster_round_failover(
+                    request, cluster_tried, cluster_failovers
+                ):
+                    # Before accepting a round that carries no answer, let a
+                    # sibling try it: another endpoint's chat template may put
+                    # the tool call where this client can read it.  Not benched
+                    # -- leaked markup is usually a property of prompt plus
+                    # template, not evidence that the endpoint is down.  Nothing
+                    # of the discarded round reached the caller (its content was
+                    # withheld and the marker frame dropped its thinking), so
+                    # replaying it is safe.
+                    switched = self._cluster_failover_pick(
+                        request, model_config, inference_model_config,
+                        messages, cluster_round, cluster_tried,
+                        "no answer (tool-call markup leaked into text)",
+                    )
+                    if switched is not None:
+                        model_config, inference_model_config = switched
+                        cluster_tried = cluster_tried.union((model_config.model_id,))
+                        cluster_failovers += 1
+                        cluster_replay_pending = True
+                        # The sibling gets its own send budget for this round.
+                        round_retry_count = 0
+                        # Same frame the re-roll path above emits: this attempt
+                        # streamed thinking, and the caller must drop it rather
+                        # than show it beside the sibling's answer.
+                        yield Message(
+                            role="assistant",
+                            timestamp=_now_iso(),
+                            content="",
+                            discard_stream_output=True,
+                        )
+                        continue
 
             # The round is kept.  Release the content prefix that was withheld
             # while it still looked like leaked tool-call markup: it was never
@@ -4595,6 +5237,11 @@ class Runtime:
             # that died mid-way, empty streams and degenerate (markup-only)
             # rounds.
             round_retry_count = 0
+            # This model is still working on the request, so restamp it: a
+            # rollout that runs ten minutes of tool rounds stays at the back of
+            # its pool for all ten minutes rather than only for the first use
+            # window.  A stamp, not a reservation -- nothing to hand back.
+            self._model_registry.mark_used(model_config)
             # Same for oversized rejections: the repaired request got through, so
             # the next round starts with a full repair budget again.
             context_recover_left = _get_context_overflow_recoveries()
