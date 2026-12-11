@@ -2935,6 +2935,15 @@ class HandlerApiMixin:
                 fresh = category_tree_builder.ensure_starter_forest(session_manager.chats_dir)
                 if fresh is not None:
                     tree = fresh
+        # 环境登记簿（remote_envs.json）是终端事实根的输入，但注册 / 注销环境只改
+        # 登记簿、不碰 tree.json：于是会话绑定的执行环境在终端树里根本没有节点，
+        # 右键「打开终端」只能报“该会话的执行环境在终端树中没有对应节点”。后台正在
+        # 重建时不插手（重建本身就会按最新登记簿生成终端根）。
+        if tree.get("tree") and not tree.get("building"):
+            refreshed = category_tree_builder.refresh_facts_if_drifted(
+                session_manager.chats_dir, tree)
+            if refreshed is not None:
+                tree = refreshed
         self._send_json_response(200, tree)
 
     def _handle_terminal_layer_add(self) -> None:

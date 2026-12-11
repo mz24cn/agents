@@ -2752,6 +2752,60 @@ def ensure_starter_forest(chats_dir: str | os.PathLike) -> dict | None:
     return doc
 
 
+def terminal_environment_drift(doc: dict, remote_envs: list[dict] | None = None) -> bool:
+    """终端根里的环境层与登记簿（remote_envs.json）是否已经脱节。
+
+    注册 / 注销远程环境只写登记簿，不改 tree.json，于是终端根还停在旧形状：
+    要么根本没有环境子级（前端 ``locateTerminalEnvNode`` 按 ``env_id`` 找不到节点，
+    会话右键「打开终端」只能说“该会话的执行环境在终端树中没有对应节点”，只能退到
+    “直接打开会话终端”），要么留着已注销环境的死节点。登记簿是权威来源，比对纯内存，
+    不读会话文件，所以可以每次轮询都查。
+    """
+    roots = [r for r in (doc or {}).get("tree") or [] if isinstance(r, dict)]
+    terminal_root = next(
+        (r for r in roots if str(r.get("type") or "") == TYPE_TERMINAL), None)
+    if terminal_root is None:
+        return True
+    env_ids = {str(e.get("id") or "").strip() for e in (remote_envs or [])}
+    env_ids = {e for e in env_ids if e and normalize_environment(e) != LOCAL_ENVIRONMENT_KEY}
+    env_kids = [c for c in terminal_root.get("children") or []
+                if isinstance(c, dict) and str(c.get("type") or "") == TYPE_TERMINAL]
+    if not env_ids:
+        # 单环境形态：根本身就是"本地"（env_id=''），不该出现环境子级。
+        # 注意用「键在不在」而不是「值真不真」——空串正是本地的合法 env_id。
+        return bool(env_kids) or ("env_id" not in terminal_root
+                                  or str(terminal_root.get("env_id")) != "")
+    expected = set(env_ids)
+    expected.add("")
+    return {str(c.get("env_id") or "") for c in env_kids} != expected
+
+
+def refresh_facts_if_drifted(chats_dir: str | os.PathLike,
+                             doc: dict | None = None) -> dict | None:
+    """事实根的**输入**变了（环境登记增删）时同步刷一次事实根并落盘。
+
+    只刷 ``refresh_facts``（保住主题子树与全部 LLM 命名，不重新聚类），且只在
+    终端环境层与登记簿对不上时才付出 ``load_sessions`` 的代价——对上了就返回
+    ``None``，轮询不会反复重写磁盘。
+    """
+    chats = Path(chats_dir)
+    if doc is None:
+        doc = _read_tree_document(chats)
+    if not doc or not doc.get("tree"):
+        return None
+    remote_envs = load_remote_envs(chats)
+    if not terminal_environment_drift(doc, remote_envs):
+        return None
+    try:
+        refreshed = refresh_facts(doc, load_sessions(chats), remote_envs)
+    except (ValueError, OSError) as exc:
+        # 刷不动就保持现状：侧栏有（旧的）入口也比没有强。
+        logger.warning("事实根刷新失败，保留现有 tree.json: %s", exc)
+        return None
+    atomic_write_tree_json(chats / "tree.json", refreshed)
+    return refreshed
+
+
 def refresh_facts(doc: dict, rows: list[dict], remote_envs: list[dict] | None = None) -> dict:
     """就地刷新森林文档的事实根，保留主题子树（含全部 LLM 命名）。
 

@@ -2232,6 +2232,43 @@ class TestSessionAPI:
         assert category["children"] == []
         assert builder._read_tree_document(chats_dir) is not None, "starter 森林要落盘"
 
+    def test_registered_environment_appears_in_the_terminal_tree(self, server_with_env):
+        """注册远程执行环境后，终端根当场长出「本地」+该环境，不需要重新聚类。
+
+        登记环境只写 remote_envs.json，以前不碰 tree.json：会话绑定的环境在终端
+        树里没有节点，右键「打开终端」就只能报“该会话的执行环境在终端树中没有对应
+        节点”，用户被赶到“直接打开会话终端”。
+        """
+        import json as _json
+
+        chats_dir = server_with_env._session_manager.chats_dir
+        os.makedirs(chats_dir, exist_ok=True)
+        for i in range(2):
+            sid = f"260101_92000{i}"
+            session_dir = os.path.join(chats_dir, sid)
+            os.makedirs(session_dir, exist_ok=True)
+            with open(os.path.join(session_dir, "conversation.json"), "w",
+                      encoding="utf-8") as f:
+                _json.dump({"meta": {"session_id": sid}, "messages": []}, f)
+            server_with_env._session_manager.on_session_created(sid)
+
+        status, body = _get(server_with_env, "/v1/sessions/tree")
+        terminal = next(n for n in body["tree"] if n.get("type") == "terminal")
+        assert terminal.get("env_id") == ""          # 只有本地，根就是本地环境节点
+
+        # remote_envs.json 写在 DATA_DIR（chat_data 的父目录），登记簿是终端环境的权威来源
+        with open(os.path.join(os.path.dirname(os.path.abspath(chats_dir)),
+                               "remote_envs.json"), "w", encoding="utf-8") as f:
+            _json.dump({"envs": [{"id": "http://child:7988",
+                                  "url": "http://child:7988"}]}, f)
+
+        status, body = _get(server_with_env, "/v1/sessions/tree")
+        assert status == 200
+        terminal = next(n for n in body["tree"] if n.get("type") == "terminal")
+        env_ids = [c.get("env_id") for c in terminal.get("children") or []
+                   if isinstance(c, dict) and c.get("type") == "terminal"]
+        assert env_ids == ["", "http://child:7988"], "终端树里现在有可定位的环境节点了"
+
     def test_session_tree_rebuilds_when_version_stale(self, server_with_env, monkeypatch):
         """磁盘上是 v1 单树且会话数 > 5：GET /v1/sessions/tree 后台重建为 v2 森林。"""
         import json as _json

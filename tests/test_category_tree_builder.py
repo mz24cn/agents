@@ -516,6 +516,55 @@ class TestStarterForest:
         assert layers == ["prod"]
 
 
+class TestTerminalEnvironmentDrift:
+    """环境登记簿变了，终端根得跟着变——但不该为此重新聚类。"""
+
+    def test_registered_env_gets_its_node_without_a_rebuild(self, tmp_path):
+        chats = tmp_path / "chats"
+        chats.mkdir()
+        _make_topics(chats, ["onlytopic"], per_topic=2)
+        doc = builder.ensure_starter_forest(chats)
+        # 单环境形态：根本身就是"本地"，与空登记簿一致
+        assert builder.terminal_environment_drift(doc, []) is False
+
+        (tmp_path / "remote_envs.json").write_text(json.dumps(
+            {"envs": [{"id": "http://child:7988", "url": "http://child:7988"}]}),
+            encoding="utf-8")
+        assert builder.terminal_environment_drift(
+            doc, [{"id": "http://child:7988"}]) is True
+
+        refreshed = builder.refresh_facts_if_drifted(chats)
+        assert refreshed is not None
+        env_kids = [c for c in _roots_by_type(refreshed)["terminal"]["children"]
+                    if isinstance(c, dict) and c.get("type") == "terminal"]
+        # 本地在前，登记的环境在后 —— 前端 locateTerminalEnvNode(env_id) 找的就是这些
+        assert [c["env_id"] for c in env_kids] == ["", "http://child:7988"]
+
+        # 对上了之后轮询不该反复重写磁盘
+        stamp = (chats / "tree.json").stat().st_mtime_ns
+        assert builder.refresh_facts_if_drifted(chats) is None
+        assert (chats / "tree.json").stat().st_mtime_ns == stamp
+
+    def test_layers_follow_their_environment_and_topics_keep_their_names(self, tmp_path):
+        """刷新事实根时：嵌套终端链落到"本地"下，主题子树与命名一个字都不改。"""
+        chats = tmp_path / "chats"
+        chats.mkdir()
+        _make_topics(chats, ["alphaword", "betaword", "gammaword"], per_topic=4)
+        doc = builder.build_chats_dir(chats, llm=lambda prompt: "主题甲")
+        builder.add_terminal_layer(doc, "", "ssh prod", name="prod")
+        (chats / "tree.json").write_text(json.dumps(doc, ensure_ascii=False), "utf-8")
+        (tmp_path / "remote_envs.json").write_text(json.dumps(
+            {"envs": [{"id": "http://child:7988"}]}), encoding="utf-8")
+
+        refreshed = builder.refresh_facts_if_drifted(chats)
+        assert refreshed is not None
+        terminal_root = _roots_by_type(refreshed)["terminal"]
+        local = next(c for c in terminal_root["children"] if c.get("env_id") == "")
+        assert [c.get("name") for c in local.get("children") or []] == ["prod"]
+        assert "主题甲" in json.dumps(_roots_by_type(refreshed)["category"],
+                                     ensure_ascii=False)
+
+
 def test_llm_names_bottom_up(tmp_path):
     chats = tmp_path / "chats"
     chats.mkdir()
