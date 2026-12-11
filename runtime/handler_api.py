@@ -2155,7 +2155,14 @@ class HandlerApiMixin:
         try:
             with tempfile.TemporaryDirectory(prefix="agent-update-") as tmp_dir:
                 archive_path = os.path.join(tmp_dir, "update.tar.gz")
-                extract_dir = os.path.join(tmp_dir, "extract")
+                # Resolve the extraction root before using it as a containment
+                # boundary.  Every check below compares realpath() output, so an
+                # unresolved base disagrees with itself: on macOS ``tempfile``
+                # hands out /var/folders/…/T while realpath() reports
+                # /private/var/… (/var — like /tmp — is a symlink), which made
+                # commonpath() reject *every* member of every delta, starting
+                # with "Archive member escapes target: README.md".
+                extract_dir = os.path.realpath(os.path.join(tmp_dir, "extract"))
                 os.makedirs(extract_dir, exist_ok=True)
                 with open(archive_path, "wb") as fh:
                     fh.write(tar_data)

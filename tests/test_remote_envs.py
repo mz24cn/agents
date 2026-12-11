@@ -22,6 +22,7 @@ import io
 import json
 import os
 import tarfile
+import tempfile
 import threading
 import time
 import urllib.error
@@ -1553,6 +1554,125 @@ class TestSetupPushFrontendDist:
         assert (dist / "index.html").read_text(encoding="utf-8") == "<p>parent</p>\n"
         assert (dist / "assets" / "index-parent.js").is_file()
         assert not (dist / "assets" / "index-old.js").exists()
+
+
+# ---------------------------------------------------------------------------
+# op=push: a temp directory reached through a symlink (macOS)
+# ---------------------------------------------------------------------------
+
+
+class _SymlinkedTempfileShim:
+    """``tempfile`` stand-in that hands out paths routed through a symlink.
+
+    macOS is the case this stands in for: ``TMPDIR`` is ``/var/folders/…/T``,
+    and ``/var`` (like ``/tmp``) is a symlink into ``/private``.  Anything that
+    spells a path one way and resolves it with ``realpath()`` the other way
+    disagrees with itself there.
+    """
+
+    def __init__(self, base_dir):
+        real_root = base_dir / "tmp-real"
+        real_root.mkdir(parents=True, exist_ok=True)
+        link_root = base_dir / "tmp-link"
+        if not link_root.is_symlink():
+            try:
+                link_root.symlink_to(real_root, target_is_directory=True)
+            except (OSError, NotImplementedError):
+                pytest.skip("this platform cannot create directory symlinks")
+        self._real_root = real_root
+        self._link_root = link_root
+
+    def TemporaryDirectory(self, *args, **kwargs):
+        kwargs["dir"] = str(self._real_root)
+        shim = self
+
+        class _ViaSymlink:
+            def __init__(self, *inner_args, **inner_kwargs):
+                self._inner = tempfile.TemporaryDirectory(*inner_args, **inner_kwargs)
+                self.name = str(shim._link_root / os.path.basename(self._inner.name))
+
+            def __enter__(self):
+                return self.name
+
+            def __exit__(self, *exc):
+                return self._inner.__exit__(*exc)
+
+        return _ViaSymlink(*args, **kwargs)
+
+    def __getattr__(self, item):
+        # mkdtemp and everything else still behaves like the real module.
+        return getattr(tempfile, item)
+
+
+class TestSetupPushSymlinkedTempDir:
+    """A delta must apply on hosts whose temp dir is a symlinked path.
+
+    Regression (every macOS environment): the receiver used the raw
+    ``tempfile`` path as its containment boundary while comparing against
+    ``realpath()`` output, so ``commonpath`` never agreed and each member —
+    starting with the first — was reported as escaping::
+
+        Failed to apply update: Archive member escapes target: README.md
+    """
+
+    _PUSH_PATH = "/v1/setup?op=push&frontend_build=300101_000000&backend_build=300101_000000"
+
+    @staticmethod
+    def _push(server, tmp_path, project, tar):
+        with patch.object(handler_api_module, "tempfile", _SymlinkedTempfileShim(tmp_path)), \
+                patch.object(handler_api_module, "__file__",
+                             str(project / "runtime" / "handler_api.py")):
+            return _request_raw(server, "POST", TestSetupPushSymlinkedTempDir._PUSH_PATH, tar)
+
+    @staticmethod
+    def _make_project(tmp_path):
+        project = tmp_path / "target"
+        (project / "runtime").mkdir(parents=True, exist_ok=True)
+        _write_text(project / "README.md", "old\n")
+        return project
+
+    def test_delta_applies_when_the_temp_root_is_a_symlink(self, server, tmp_path):
+        # No .py member: a Python file would trigger the execv restart.
+        tar = _make_tar_bytes({
+            "README.md": "new\n",
+            "runtime/build_version": "300101_000000",
+        })
+        project = self._make_project(tmp_path)
+
+        status, body = self._push(server, tmp_path, project, tar)
+
+        assert status == 200, body
+        assert body["updated"] is True
+        assert (project / "README.md").read_text(encoding="utf-8") == "new\n"
+        assert (project / "runtime" / "build_version").is_file()
+
+    def test_whole_frontend_swap_survives_a_symlinked_temp_root(self, server, tmp_path):
+        project = self._make_project(tmp_path)
+        dist = project / "web" / "dist"
+        _write_text(dist / "index.html", "<p>old</p>\n")
+        tar = _make_tar_bytes({
+            "web/dist/index.html": "<p>new</p>\n",
+            "web/dist/assets/index-fresh.js": "fresh\n",
+        })
+
+        status, body = self._push(server, tmp_path, project, tar)
+
+        assert status == 200, body
+        assert (dist / "index.html").read_text(encoding="utf-8") == "<p>new</p>\n"
+        assert (dist / "assets" / "index-fresh.js").is_file()
+
+    def test_traversal_is_still_refused_when_the_temp_root_is_a_symlink(
+        self, server, tmp_path,
+    ):
+        """Resolving the boundary must not open the door it was meant to shut."""
+        project = self._make_project(tmp_path)
+        tar = _make_tar_bytes({"../escaped.txt": "no\n", "README.md": "new\n"})
+
+        status, body = self._push(server, tmp_path, project, tar)
+
+        assert status == 500
+        assert (tmp_path / "escaped.txt").is_file() is False
+        assert (project / "README.md").read_text(encoding="utf-8") == "old\n"
 
 
 # ---------------------------------------------------------------------------
