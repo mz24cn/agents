@@ -678,6 +678,7 @@ export default {
     noSessionDirectories: 'This session is not in any directory',
     recentSessions: 'Recent',
     sessionDirectoryEmpty: 'No session categories',
+    sessionDirectoryTopicsPending: 'Too few sessions to cluster topics yet',
     sessionTreeBuilding: 'Building session directory in the background, refreshing every 10s…',
     terminalLayerNew: 'New nested terminal',
     terminalLayerEdit: 'Edit entry command',

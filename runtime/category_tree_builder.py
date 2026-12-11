@@ -2,9 +2,16 @@
 
 两个职责：
 
-1. 触发：``GET /v1/sessions/tree`` 发现 tree.json 不存在且会话数量大于 5 时，
-   调用 :func:`start_build` 在守护线程中执行本模块的构建逻辑（进程内，
-   因此可以复用标题生成所用的推理函数为大模型命名分类）。
+1. 触发：``GET /v1/sessions/tree`` 按**两种门槛**分别补齐——
+
+   * 事实根（工作区/标签/终端/历史）与语料多少无关，磁盘上没有可迁移的森林时
+     **同步**调 :func:`ensure_starter_forest` 补一份只含事实根的起步森林
+     （``facts_only``，主题根留空）；否则新装环境（会话少于 ``MIN_SESSIONS`` 条）
+     侧栏连"本地终端"入口都没有；
+   * 主题聚类 + LLM 命名要等会话数量大于 :data:`MIN_SESSIONS` 才值得跑，由
+     :func:`start_build` 在守护线程中执行（进程内，因此可复用标题生成所用的推理
+     函数为大模型命名分类）；起步森林正是靠 ``facts_only`` 标记不被当成成品，
+     够数后会被真正的聚类覆盖。
 2. 构建：扫描 chats_dir 下全部会话，以"文件改动路径(file_journals) >
    workspace > 标题 > 正文"的加权文本做 TF-IDF + KMeans 递归分裂
    （scikit-learn 不可用时退化为纯 Python k-means），生成层次分类树，
@@ -61,6 +68,12 @@ RETRY_COOLDOWN_SECONDS = 30.0
 MIN_SESSIONS = 5
 MAX_LEAF_SIZE = 10
 DEFAULT_SEED = 137
+
+# tree.json 的标记：这份文档只有**事实根**（工作区/标签/终端/历史），主题根是空的，
+# 因为会话数还不够聚类（见 :data:`MIN_SESSIONS` 与 :func:`build_starter_forest`）。
+# 它必须能被后续的完整构建**就地替换**：版本门控认它已经最新，只有这个标记能让
+# :func:`start_build` 在会话长够数之后真正去聚类命名，而不是永远停在起步形态。
+FACTS_ONLY_KEY = "facts_only"
 
 
 def dynamic_max_leaf(session_count: int) -> int:
@@ -334,10 +347,13 @@ def start_build(chats_dir: str, llm=None) -> bool:
     tree_path = os.path.join(chats_dir, "tree.json")
     if os.path.isfile(tree_path):
         # 已是当前版本才跳过；旧版本（如 v1 单树 → v2 森林）允许重建升级。
+        # **起步森林不算数**：它的主题根是空的，只是等会话长够数前的入口，
+        # 版本相同也必须能被真正的聚类覆盖。
         try:
             with open(tree_path, "r", encoding="utf-8") as fh:
                 doc = json.load(fh)
-            if int(doc.get("version") or 1) >= TREE_VERSION:
+            if (int(doc.get("version") or 1) >= TREE_VERSION
+                    and not doc.get(FACTS_ONLY_KEY)):
                 return False
         except (json.JSONDecodeError, OSError, TypeError, ValueError):
             pass
@@ -2584,16 +2600,32 @@ def build_document(rows: list[dict], max_leaf: int | None = None, seed: int = DE
             "max_categories_per_conversation": max(membership.values()) if membership else 0,
             "max_leaf_size": max_leaf,
         },
-        "tree": [
-            build_category_root(tree),
-            build_workspace_root(rows, category_roots=tree, max_leaf=max_leaf),
-            build_labels_root(rows),
-            build_terminal_root(rows, remote_envs,
-                                existing_root=_terminal_root_of(existing_document)
-                                if existing_document else None),
-            build_history_root(rows),
-        ],
+        "tree": _forest_roots(rows, tree, max_leaf, remote_envs, existing_document),
     }
+    return _add_root_stats(doc)
+
+
+def _forest_roots(rows: list[dict], category_tree: list[dict], max_leaf: int,
+                  remote_envs: list[dict] | None,
+                  existing_document: dict | None = None) -> list[dict]:
+    """森林的五个根：主题（聚类结果，可为空）+ 工作区/标签/终端/历史四个事实根。
+
+    主题与事实根分开构造，**会话数不足时只缺主题**：``build_starter_forest``
+    就是拿空的主题子树调这里，其余四个根照常按事实生成。
+    """
+    return [
+        build_category_root(category_tree),
+        build_workspace_root(rows, category_roots=category_tree, max_leaf=max_leaf),
+        build_labels_root(rows),
+        build_terminal_root(rows, remote_envs,
+                            existing_root=_terminal_root_of(existing_document)
+                            if existing_document else None),
+        build_history_root(rows),
+    ]
+
+
+def _add_root_stats(doc: dict) -> dict:
+    """把各根自己算出的计数搬到文档 stats（前端与日志都读这里）。"""
     workspace_root = doc["tree"][1]
     labels_root = doc["tree"][2]
     terminal_root = doc["tree"][3]
@@ -2632,6 +2664,92 @@ def build_chats_dir(chats_dir: str | os.PathLike, llm=None,
     return build_document(rows, max_leaf, seed, llm=llm,
                           remote_envs=load_remote_envs(chats),
                           existing_document=existing_document)
+
+
+def build_starter_forest(chats_dir: str | os.PathLike,
+                         rows: list[dict] | None = None,
+                         remote_envs: list[dict] | None = None,
+                         existing_document: dict | None = None) -> dict:
+    """只有事实根的**起步森林**：不需要 LLM、不需要聚类，会话 0 条也能建。
+
+    ``MIN_SESSIONS`` 是**主题聚类**的门槛——五条语料聚不出有意义的类，也不值得
+    花一次 LLM 命名。但它此前顺带成了整份 tree.json 的门槛：``build_chats_dir``
+    直接返回 ``None``，于是新装环境（会话还少于六条）一个根都没有，侧栏的
+    终端 / 工作区显示"暂无分类目录"，会话右键"打开终端"找不到环境节点，
+    exec_cli 真实 cd 过的层级更无从显示；而 ``ensure_session_facts`` 只在
+    tree.json **已存在**时增量补挂，所以这个状态会一直持续到第 6 条会话为止。
+    工作区目录、执行环境、标签、月份都是 index.json / meta 里的现成事实，
+    与语料多少无关，不该跟着聚类的门槛一起缺席。
+
+    主题根保留为**空的** ``type=category`` 根（``refresh_facts`` 与
+    ``document_is_migratable`` 都要求它在），等会话长过门槛后由
+    :func:`start_build` 升级为完整聚类树——:data:`FACTS_ONLY_KEY` 就是让版本
+    门控不要把这份文档当成"已完成"。用户自建的嵌套终端链照旧迁移。
+    """
+    chats = Path(chats_dir)
+    if rows is None:
+        rows = load_sessions(chats)
+    if remote_envs is None:
+        remote_envs = load_remote_envs(chats)
+    if existing_document is None:
+        existing_document = _read_tree_document(chats)
+    max_leaf = dynamic_max_leaf(len(rows))
+    doc = {
+        "version": TREE_VERSION,
+        "generated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+        "source": (
+            "runtime.category_tree_builder — starter forest: fact roots only "
+            "(workspace / labels / terminal / history). 主题根为空，会话数超过 "
+            f"{MIN_SESSIONS} 后由后台构建替换为聚类 + 命名的完整森林。"
+        ),
+        "experimental": True,
+        FACTS_ONLY_KEY: True,
+        "stats": {
+            "conversation_count": len(rows),
+            "attached_conversation_count": 0,
+            "terminal_category_count": 0,
+            "membership_edge_count": 0,
+            "multi_category_conversation_count": 0,
+            "max_categories_per_conversation": 0,
+            "max_leaf_size": max_leaf,
+        },
+        "tree": _forest_roots(rows, [], max_leaf, remote_envs, existing_document),
+    }
+    return _add_root_stats(doc)
+
+
+def _read_tree_document(chats_dir) -> dict | None:
+    """读磁盘上的 tree.json；缺失/损坏返回 ``None``（不抛）。"""
+    try:
+        with open(Path(chats_dir) / "tree.json", "r", encoding="utf-8") as fh:
+            doc = json.load(fh)
+    except (OSError, json.JSONDecodeError):
+        return None
+    return doc if isinstance(doc, dict) else None
+
+
+def ensure_starter_forest(chats_dir: str | os.PathLike) -> dict | None:
+    """磁盘上没有完整森林时，**同步**补一份起步森林并落盘，返回新文档。
+
+    给 ``GET /v1/sessions/tree`` 用：事实根不需要后台线程，也不该让用户多刷
+    一次才看到入口。已有可迁移的旧版本文档时只刷事实根（保住主题树和用户
+    自建的终端链）；已经是当前版本的完整森林则原样返回 ``None``，交给
+    :func:`start_build` 与增量维护，不在每次轮询里重写磁盘。
+    """
+    tree_path = Path(chats_dir) / "tree.json"
+    existing = _read_tree_document(tree_path.parent)
+    if existing is not None:
+        if _document_version(existing) >= TREE_VERSION:
+            # 当前版本一律不动：完整森林是成品，起步森林由 ensure_session_facts
+            # 在会话增删时增量补挂 —— 都不该在每次轮询里被重写一遍。
+            return None
+        migrated = migrate_document(chats_dir)
+        if migrated is not None:
+            atomic_write_tree_json(tree_path, migrated)
+            return migrated
+    doc = build_starter_forest(chats_dir, existing_document=existing)
+    atomic_write_tree_json(tree_path, doc)
+    return doc
 
 
 def refresh_facts(doc: dict, rows: list[dict], remote_envs: list[dict] | None = None) -> dict:

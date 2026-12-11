@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+import time
 from collections import Counter
 from pathlib import Path
 
@@ -369,6 +370,150 @@ def test_build_chats_dir_respects_min_sessions(tmp_path):
     chats.mkdir()
     _make_topics(chats, ["onlytopic"], per_topic=5)
     assert builder.build_chats_dir(chats) is None
+
+
+def _roots_by_type(doc: dict) -> dict:
+    return {str(r.get("type")): r for r in doc.get("tree") or []}
+
+
+def _await_build(timeout: float = 20.0) -> dict:
+    """等后台构建线程结束（start_build 是守护线程，测试要确定性结果）。"""
+    deadline = time.monotonic() + timeout
+    while builder.build_state()["building"]:
+        if time.monotonic() > deadline:
+            pytest.fail("category tree build did not finish")
+        time.sleep(0.05)
+    return builder.build_state()
+
+
+class TestStarterForest:
+    """会话还不够聚类时，**事实根**也必须存在。
+
+    回归：``MIN_SESSIONS`` 本是主题聚类的门槛，却顺带挡下了整份 tree.json ——
+    新装环境（会话少于六条）一个根都没有，侧栏在终端/工作区模式下显示
+    “暂无分类目录”，会话右键「打开终端」找不到环境节点，只能退到“直接打开
+    会话终端”；而 ``ensure_session_facts`` 只在 tree.json 已存在时增量补挂，
+    所以这个状态会一直持续到第 6 条会话。
+    """
+
+    def test_fact_roots_exist_below_min_sessions(self, tmp_path):
+        chats = tmp_path / "chats"
+        chats.mkdir()
+        _make_topics(chats, ["onlytopic"], per_topic=3)
+
+        # 聚类仍然不做：门槛语义没变，变的只是“没有主题不代表没有事实”。
+        assert builder.build_chats_dir(chats) is None
+
+        doc = builder.ensure_starter_forest(chats)
+        assert doc is not None
+        assert doc[builder.FACTS_ONLY_KEY] is True
+        roots = _roots_by_type(doc)
+        assert roots["category"]["children"] == []
+        # 单环境形态：终端根本身就是“本地”环境节点，env_id='' 是前端
+        # locateTerminalEnvNode 与右键菜单识别它的依据。
+        assert roots["terminal"]["name"] == builder.TERMINAL_ROOT_NAME
+        assert roots["terminal"]["env_id"] == ""
+        assert doc["stats"]["workspace_node_count"] >= 1
+        persisted = json.loads((chats / "tree.json").read_text(encoding="utf-8"))
+        assert persisted["version"] == builder.TREE_VERSION
+
+    def test_workspaces_and_labels_are_mounted(self, tmp_path):
+        chats = tmp_path / "chats"
+        chats.mkdir()
+        _make_topics(chats, ["onlytopic"], per_topic=2)
+        doc = builder.build_starter_forest(chats)
+        workspace_root = _roots_by_type(doc)["workspace"]
+        assert workspace_root["stats"]["workspace_count"] >= 1
+        # 会话在事实根里看得见（此前小安装连这一层都没有）
+        assert json.dumps(workspace_root, ensure_ascii=False).count("2601") >= 2
+
+    def test_no_sessions_still_offers_the_local_terminal(self, tmp_path):
+        chats = tmp_path / "chats"
+        chats.mkdir()
+        roots = _roots_by_type(builder.ensure_starter_forest(chats))
+        assert roots["terminal"]["env_id"] == ""
+        assert roots["category"]["children"] == []
+
+    def test_second_request_does_not_rewrite_the_document(self, tmp_path):
+        """起步森林由 ensure_session_facts 增量维护，轮询不该每次重写磁盘。"""
+        chats = tmp_path / "chats"
+        chats.mkdir()
+        _make_topics(chats, ["onlytopic"], per_topic=2)
+        assert builder.ensure_starter_forest(chats) is not None
+        stamp = (chats / "tree.json").stat().st_mtime_ns
+        assert builder.ensure_starter_forest(chats) is None
+        assert (chats / "tree.json").stat().st_mtime_ns == stamp
+
+    def test_facts_keep_mounting_into_the_starter_forest(self, tmp_path):
+        """起步森林不是「等第 6 条会话」的占位：之后的会话照样被增量补挂。"""
+        from runtime.session_manager import SessionManager
+
+        chats = tmp_path / "chats"
+        chats.mkdir()
+        _make_topics(chats, ["onlytopic"], per_topic=2)
+        builder.ensure_starter_forest(chats)
+
+        sid = "260102_120000"
+        (chats / sid).mkdir()
+        (chats / sid / "conversation.json").write_text(json.dumps(
+            {"meta": {"session_id": sid, "workspace": "/srv/app"},
+             "messages": [{"role": "user", "content": "hi"}]}), encoding="utf-8")
+
+        sm = SessionManager(str(chats))
+        assert sm.ensure_session_facts(sid, fields=("/srv/app", "local", "202601")) is True
+
+        doc = json.loads((chats / "tree.json").read_text(encoding="utf-8"))
+        assert sid in json.dumps(doc, ensure_ascii=False), "新会话该出现在工作区/历史根里"
+        # 补挂不该把起步森林当成聚类成品
+        assert doc.get(builder.FACTS_ONLY_KEY) is True
+
+    def test_deleting_the_last_session_keeps_the_entry_points(self, tmp_path):
+        """删掉最后一条会话不该把起步森林一起删没（否则侧栏又空了）。"""
+        from runtime.session_manager import SessionManager
+
+        chats = tmp_path / "chats"
+        chats.mkdir()
+        sids = _make_topics(chats, ["onlytopic"], per_topic=2)
+        builder.ensure_starter_forest(chats)
+
+        sm = SessionManager(str(chats))
+        for sid in sids:
+            sm.remove_session_from_tree(sid)
+
+        assert (chats / "tree.json").exists()
+        roots = _roots_by_type(json.loads((chats / "tree.json").read_text("utf-8")))
+        assert roots["terminal"]["env_id"] == ""
+
+    def test_starter_forest_is_replaced_once_sessions_are_enough(self, tmp_path):
+        """版本门控不能把起步森林当成品：会话长够数就得真的去聚类。"""
+        chats = tmp_path / "chats"
+        chats.mkdir()
+        sids = _make_topics(chats, ["alphaword", "betaword", "gammaword"], per_topic=4)
+        assert len(sids) > builder.MIN_SESSIONS
+        builder.ensure_starter_forest(chats)
+
+        builder.reset_state_for_tests()
+        assert builder.start_build(chats, llm=None) is True
+        state = _await_build()
+        assert state["last_error"] is None
+
+        doc = json.loads((chats / "tree.json").read_text(encoding="utf-8"))
+        assert builder.FACTS_ONLY_KEY not in doc
+        assert _roots_by_type(doc)["category"]["children"], "主题根仍为空 = 没有聚类"
+
+    def test_user_terminal_layers_survive_the_upgrade(self, tmp_path):
+        """起步森林里用户自建的嵌套终端链，升级为完整森林时不能丢。"""
+        chats = tmp_path / "chats"
+        chats.mkdir()
+        _make_topics(chats, ["alphaword", "betaword", "gammaword"], per_topic=4)
+        doc = builder.ensure_starter_forest(chats)
+        builder.add_terminal_layer(doc, "", "ssh prod", name="prod")
+        (chats / "tree.json").write_text(json.dumps(doc, ensure_ascii=False), "utf-8")
+
+        full = builder.build_chats_dir(chats, llm=None)
+        terminal_root = _roots_by_type(full)["terminal"]
+        layers = [c.get("name") for c in terminal_root.get("children") or []]
+        assert layers == ["prod"]
 
 
 def test_llm_names_bottom_up(tmp_path):

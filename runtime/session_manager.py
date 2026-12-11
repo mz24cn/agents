@@ -1257,8 +1257,15 @@ class SessionManager:
         # 分类全空即视为树失效（删除 tree.json，之后满足条件会重建整个森林，
         # 包括工作区与终端根）——但用户手工搭的嵌套终端链不能跟着分类一起丢：
         # 删掉最后几个会话不该顺手清空"终端"目录里的自建环境。
+        # 起步森林（只有事实根，主题根空着是设计如此）同样不能因为分类为空就删：
+        # 删掉等于把会话还很少的环境打回“暂无分类目录”，终端入口又没了。
+        try:
+            from runtime.category_tree_builder import FACTS_ONLY_KEY
+        except Exception:  # pragma: no cover - 该模块在 3.7 上可能编译不过
+            FACTS_ONLY_KEY = "facts_only"
         if (sum(count_category(top) for top in kept_top) == 0
-                and not any(has_user_layer(top) for top in kept_top)):
+                and not any(has_user_layer(top) for top in kept_top)
+                and not data.get(FACTS_ONLY_KEY)):
             try:
                 os.remove(self._category_tree_path)
             except OSError as exc:

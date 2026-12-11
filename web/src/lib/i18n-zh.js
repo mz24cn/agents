@@ -651,6 +651,7 @@ export default {
     noSessionDirectories: '该会话暂无所属目录',
     recentSessions: '最近',
     sessionDirectoryEmpty: '暂无分类目录',
+    sessionDirectoryTopicsPending: '会话还少，主题分类还没生成',
     sessionTreeBuilding: '分类目录正在后台生成，每 10 秒自动刷新…',
     terminalLayerNew: '新建子终端',
     terminalLayerEdit: '编辑进入指令',

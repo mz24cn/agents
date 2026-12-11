@@ -63,6 +63,8 @@
   let selectedCategory = $state('')
   let categoryTreePromise = null
   let categoryTreeBuilding = $state(false)
+  /** 森林只有事实根（工作区/标签/终端/历史），主题根空着等会话够数再聚类。 */
+  let categoryTreeTopicsPending = $state(false)
   let categoryTreePollTimer = null
   let categoryTreePolling = false
   const CATEGORY_TREE_POLL_MS = 10000
@@ -670,6 +672,8 @@
     categoryTreePromise = sessions.tree()
       .then(data => {
         categoryTree = data.tree || []
+        // 起步森林：事实根已在，主题根是空的（不是"坏了"），文案要说清差别。
+        categoryTreeTopicsPending = data.facts_only === true
         rememberWorkspaceDefaultKey()
         if (data.building) {
           // 后端正在后台生成分类树：显示提示并按固定间隔重试，直到 building 消失
@@ -687,6 +691,7 @@
       })
       .catch(err => {
         categoryTreeError = err.message || t('sessionDirectoryLoadFailed')
+        categoryTreeTopicsPending = false
         return []
       })
       .finally(() => {
@@ -3093,7 +3098,12 @@
         {:else if categoryTreeError && categoryTree.length === 0}
           <div class="session-error">{categoryTreeError}</div>
         {:else if treeTopNodes.length === 0 && !categoryTreeBuilding}
-          <div class="session-empty">{t('sessionDirectoryEmpty')}</div>
+          <!-- 起步森林里主题根是空的（会话还不够聚类），这不是"目录坏了"，
+               说清楚比一句"暂无分类目录"少一次误报。 -->
+          <div class="session-empty">
+            {t(viewMode === 'category' && categoryTreeTopicsPending
+              ? 'sessionDirectoryTopicsPending' : 'sessionDirectoryEmpty')}
+          </div>
         {:else}
           {#each treeTopNodes as node (node.category)}
             <SessionCategoryNode

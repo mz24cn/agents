@@ -1990,16 +1990,70 @@ class TestSessionAPI:
 
     def test_get_session_category_tree(self, server_with_env):
         import json as _json
+        from runtime import category_tree_builder as builder
 
         chats_dir = server_with_env._context_manager._chats_dir
         os.makedirs(chats_dir, exist_ok=True)
-        expected = {"version": 1, "tree": [{"id": 1, "name": "Root", "children": []}]}
+        # 当前版本的森林原样返回（版本不符的旧森林会被升级成 starter 森林）。
+        expected = {"version": builder.TREE_VERSION, "experimental": True,
+                    "tree": [{"id": 1, "name": "Root", "children": []}]}
         with open(os.path.join(chats_dir, "tree.json"), "w", encoding="utf-8") as f:
             _json.dump(expected, f)
 
         status, body = _get(server_with_env, "/v1/sessions/tree")
         assert status == 200
         assert body == expected
+
+    def test_get_session_category_tree_upgrades_a_stale_version(self, server_with_env):
+        """旧版本的 tree.json 不再原样吐给前端，而是升级成当前版本的森林。"""
+        import json as _json
+        from runtime import category_tree_builder as builder
+
+        chats_dir = server_with_env._context_manager._chats_dir
+        os.makedirs(chats_dir, exist_ok=True)
+        with open(os.path.join(chats_dir, "tree.json"), "w", encoding="utf-8") as f:
+            _json.dump({"version": 1, "tree": [{"id": 1, "name": "Root",
+                                                "children": []}]}, f)
+
+        status, body = _get(server_with_env, "/v1/sessions/tree")
+
+        assert status == 200
+        assert body["version"] == builder.TREE_VERSION
+        assert {node.get("type") for node in body["tree"]} >= {"category", "terminal"}
+
+    def test_starter_forest_gives_a_terminal_entry_from_the_first_session(
+        self, server_with_env,
+    ):
+        """会话还少时，第一次拉树就该带着“本地终端”/工作区入口。
+
+        曾经 tree.json 只在会话数超过 ``MIN_SESSIONS`` 时才生成，于是新装环境的
+        侧栏在终端/工作区模式下显示“暂无分类目录”，会话右键「打开终端」只剩
+        “直接打开会话终端”这条退路——事实根本不需要聚类，也不该缺席。
+        """
+        from runtime import category_tree_builder as builder
+
+        chats_dir = server_with_env._context_manager._chats_dir
+        os.makedirs(chats_dir, exist_ok=True)
+        sids = [f"260101_10000{i}" for i in range(2)]
+        for sid in sids:
+            os.makedirs(os.path.join(chats_dir, sid), exist_ok=True)
+            with open(os.path.join(chats_dir, sid, "conversation.json"), "w",
+                      encoding="utf-8") as f:
+                json.dump({"meta": {"session_id": sid},
+                           "messages": [{"role": "user", "content": "hello"}]}, f)
+        with open(os.path.join(chats_dir, "index.json"), "w", encoding="utf-8") as f:
+            json.dump({sid: {"session_id": sid, "title": sid} for sid in sids}, f)
+
+        status, body = _get(server_with_env, "/v1/sessions/tree")
+
+        assert status == 200
+        assert not body.get("building"), "会话不足门槛时不该把入口也推到后台构建"
+        kinds = {node.get("type") for node in body["tree"]}
+        assert {"category", "workspace", "terminal", "history"} <= kinds
+        terminal = next(node for node in body["tree"] if node.get("type") == "terminal")
+        # 前端 locateTerminalEnvNode(tree, '') 找的就是这个本地环境节点。
+        assert terminal.get("env_id") == ""
+        assert body.get(builder.FACTS_ONLY_KEY) is True
 
     def test_terminal_layer_add_and_remove_api(self, server_with_env):
         """嵌套终端层 API：新增（含子层）、级联删除、tree.json 持久化。"""
@@ -2145,7 +2199,12 @@ class TestSessionAPI:
         assert not builder.build_state()["building"]
 
     def test_session_tree_no_build_when_too_few_sessions(self, server_with_env):
-        """tree.json 缺失但会话数 <= 5 时不触发构建，响应保持空树原样。"""
+        """会话数 <= 5：不触发聚类构建，但事实根（终端/工作区/标签/历史）照样下发。
+
+        曾经这里断言的是「响应保持空树原样」——那正是侧栏终端/工作区显示
+        “暂无分类目录”、会话右键「打开终端」说“终端树里没有对应节点”的根因。
+        聚类需要样本量，事实不需要。
+        """
         import json as _json
 
         import runtime.category_tree_builder as builder
@@ -2163,8 +2222,15 @@ class TestSessionAPI:
         builder.reset_state_for_tests()
         status, body = _get(server_with_env, "/v1/sessions/tree")
         assert status == 200
-        assert body == {"version": 1, "experimental": True, "tree": []}
+        # 不跑聚类：没有 LLM 命名的主题树，也不标记构建中
         assert not builder.build_state()["building"]
+        assert body.get(builder.FACTS_ONLY_KEY) is True
+        kinds = {node.get("type") for node in body["tree"]}
+        assert {"category", "workspace", "terminal", "history", "labels"} == kinds
+        # 主题根是空的（等会话够数再聚类），其余根是事实
+        category = next(n for n in body["tree"] if n.get("type") == "category")
+        assert category["children"] == []
+        assert builder._read_tree_document(chats_dir) is not None, "starter 森林要落盘"
 
     def test_session_tree_rebuilds_when_version_stale(self, server_with_env, monkeypatch):
         """磁盘上是 v1 单树且会话数 > 5：GET /v1/sessions/tree 后台重建为 v2 森林。"""

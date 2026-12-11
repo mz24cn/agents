@@ -2902,17 +2902,26 @@ class HandlerApiMixin:
     def _handle_session_category_tree(self) -> None:
         """GET /v1/sessions/tree — 返回会话分类树。
 
-        tree.json 缺失且会话数量大于 5 时，后台触发
-        runtime/category_tree_builder.py 在守护线程中生成初步分类树（不阻塞请求）；
-        此时响应附加 building 标记，生成完成后再访问即返回真实分类树。
+        两个门槛各管各的，此前被混成了一个：
+
+        * **事实根**（工作区/标签/终端/历史）只是 index.json 与 meta 里的现成
+          事实，不依赖聚类也不依赖 LLM，任何会话数都必须有。缺了它，新装环境的
+          侧栏在终端/工作区模式下显示"暂无分类目录"，会话右键「打开终端」找不到
+          环境节点，只能退到"直接打开会话终端"。这部分**同步**补齐
+          （``category_tree_builder.ensure_starter_forest``），不让用户多刷一次。
+        * **主题聚类 + LLM 命名**只在会话数超过 ``MIN_SESSIONS`` 时在守护线程里
+          跑；此时响应附加 ``building`` 标记，生成完成后再访问即返回真实分类树。
         """
         session_manager = self.server.session_manager  # type: ignore[attr-defined]
-        tree = session_manager.get_category_tree()
         from runtime import category_tree_builder
-        # 森林 v2：磁盘上仍是 v1 单树（或没有树）时后台重建为多根森林。
-        stale = int(tree.get("version") or 1) < category_tree_builder.TREE_VERSION
-        if not session_manager.category_tree_exists() or stale:
-            if len(session_manager.list_sessions()) > 5:
+        tree = session_manager.get_category_tree()
+        # 森林缺失、版本过旧（v1 单树 → 多根森林）、或只是起步森林（主题根还空着），
+        # 都需要继续补建。
+        incomplete = (not session_manager.category_tree_exists()
+                      or int(tree.get("version") or 1) < category_tree_builder.TREE_VERSION
+                      or bool(tree.get(category_tree_builder.FACTS_ONLY_KEY)))
+        if incomplete:
+            if len(session_manager.list_sessions()) > category_tree_builder.MIN_SESSIONS:
                 category_tree_builder.start_build(
                     session_manager.chats_dir,
                     llm=category_tree_builder.make_summary_llm(session_manager),
@@ -2922,6 +2931,10 @@ class HandlerApiMixin:
                 state = category_tree_builder.build_state()
                 if state.get("last_error"):
                     tree["build_error"] = state["last_error"]
+            else:
+                fresh = category_tree_builder.ensure_starter_forest(session_manager.chats_dir)
+                if fresh is not None:
+                    tree = fresh
         self._send_json_response(200, tree)
 
     def _handle_terminal_layer_add(self) -> None:
