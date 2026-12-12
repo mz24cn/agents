@@ -140,16 +140,6 @@ jobs:
           页面上的 `versions.json` + `release.tar.gz` 就是「检查更新 → 更新」取的两样东西。
 
           校验：`sha256sum -c sha256sums.txt`（asset 与本 release 同级）。"""
-          prev = subprocess.run(["git", "describe", "--tags", "--abbrev=0", f"{tag}^"],
-                                capture_output=True, text=True).stdout.strip()
-          body = msg + "\n\n" + tpl
-          if prev and prev != tag:
-              body += f"\n\n**Full Changelog**: https://github.com/{repo}/compare/{prev}...{tag}"
-          open("/tmp/release-body.md", "w", encoding="utf-8").write(body + "\n")
-
-          if dry:
-              print(body)
-              sys.exit(0)
 
           by_tag = f"https://api.github.com/repos/{repo}/releases/tags/{tag}"
           hdr = {"Authorization": f"Bearer {tok}", "Accept": "application/vnd.github+json",
@@ -172,6 +162,28 @@ jobs:
                   err(f"{step} 失败 HTTP {exc.code} {url} :: {detail}")
               except Exception as exc:  # noqa: BLE001
                   err(f"{step} 失败：{exc} ({url})")
+
+          # 上一个 tag 用来拼 compare 链接：runner 上是 shallow clone，
+          # git describe 取不到祖先 tag，所以按 release 列表倒序找第一个不是自己的。
+          prev = ""
+          if not dry:
+              for r in call(f"https://api.github.com/repos/{repo}/releases?per_page=20", step="列出 release"):
+                  if r.get("tag_name") and r["tag_name"] != tag:
+                      prev = r["tag_name"]
+                      break
+          if not prev:
+              prev = subprocess.run(["git", "describe", "--tags", "--abbrev=0", f"{tag}^"],
+                                    capture_output=True, text=True).stdout.strip()
+          body = msg + "\n\n" + tpl
+          if prev and prev != tag:
+              body += f"\n\n**Full Changelog**: https://github.com/{repo}/compare/{prev}...{tag}"
+          else:
+              print(f"::warning::取不到 {tag} 的上一个 tag，正文里没有 compare 链接")
+          open("/tmp/release-body.md", "w", encoding="utf-8").write(body + "\n")
+
+          if dry:
+              print(body)
+              sys.exit(0)
 
           rel = call(by_tag, step="读取 release")
           rel = call(f"https://api.github.com/repos/{repo}/releases/{rel['id']}",
