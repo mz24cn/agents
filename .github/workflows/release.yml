@@ -80,84 +80,13 @@ jobs:
             echo '在线更新源（已装实例）：`'$(python3 -c 'import json;print(json.load(open("dist/release/versions.json"))["source"])')'`'
           } >> "$GITHUB_STEP_SUMMARY"
 
-      # 重打同一个 tag 时先把上一次的 release 删掉：同一 tag 名下它会被就地复用，
-      # 旧正文/旧 asset 混进来最难查。删掉重建，发布页就等于本次构建。
-      - name: Drop a previous release for this tag
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ steps.ver.outputs.tag }}
-        run: |
-          id=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
-                "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/tags/$TAG" 2>/dev/null \
-                | python3 -c 'import json,sys;print(json.load(sys.stdin).get("id",""))' 2>/dev/null || true)
-          if [ -n "$id" ]; then
-            curl -fsSL -X DELETE -H "Authorization: Bearer $GH_TOKEN" \
-                 "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/$id" > /dev/null
-            echo "已删除 $TAG 的旧 release（id $id）"
-          else
-            echo "$TAG 没有旧 release"
-          fi
-
-      # 发布页正文 = tag message（git tag -a -m 写的那段人话）+ 固定的安装模板。
-      # tag message 在网页上没有别处能读，不发进 release 就等于没写。
-      - name: Compose release notes
-        id: notes
-        env:
-          TAG: ${{ steps.ver.outputs.tag }}
-        run: |
-          # checkout 不保证把 tag 对象带到 runner（fetch-depth: 0 也不保证有 tag ref），
-          # 没有 tag ref 时 git tag -l 取到空字符串，正文就静默只剩安装模板。
-          git fetch --quiet --force origin "refs/tags/$TAG:refs/tags/$TAG" \
-            || git fetch --quiet --force --tags origin
-          # 轻量 tag 的 %(contents) 会退回 commit message，正文就不是发布说明而是提交记录；
-          # 发版只认 annotated tag。
-          kind=$(git cat-file -t "refs/tags/$TAG" 2>/dev/null || echo "无")
-          if [ "$kind" != "tag" ]; then
-            echo "tag $TAG 不是 annotated tag（类型 $kind），发版请用 git tag -a -m …" >&2
-            exit 1
-          fi
-          msg=$(git tag -l --format='%(contents)' "$TAG")
-          if [ -z "$msg" ]; then
-            echo "tag $TAG 取不到 message —— 发版必须用 annotated tag（git tag -a -m …）。" >&2
-            echo "正文里只剩安装模板的话，发布页就没有「这一版做了什么」。" >&2
-            exit 1
-          fi
-          : > /tmp/release-body.md
-          printf '%s\n\n' "$msg" >> /tmp/release-body.md
-          cat >> /tmp/release-body.md <<'TPL'
-          安装（Linux/macOS，不含任何模型/工具/agent 配置，全新安装或升级代码均可）：
-
-          ```sh
-          curl -fsSL https://github.com/${{ github.repository }}/releases/latest/download/agent-service-setup.sh | sh
-          ```
-
-          Windows PowerShell：
-
-          ```powershell
-          irm https://github.com/${{ github.repository }}/releases/latest/download/agent-service-setup.ps1 | iex
-          ```
-
-          已经装过的实例**不用重跑安装脚本**：安装时预置的更新源就是本 release，
-          页面上的 `versions.json` + `release.tar.gz` 就是「检查更新 → 更新」取的两样东西。
-
-          校验：`sha256sum -c sha256sums.txt`（asset 与本 release 同级）。
-          TPL
-          # 正文里必须真的带上 tag message 的首行，否则这一步不算成功。
-          subject=$(printf '%s\n' "$msg" | sed '/^[[:space:]]*$/d' | head -1)
-          grep -Fq -- "$subject" /tmp/release-body.md
-          cat /tmp/release-body.md
-          {
-            echo 'body<<RELEASE_BODY_EOF'
-            cat /tmp/release-body.md
-            echo 'RELEASE_BODY_EOF'
-          } >> "$GITHUB_OUTPUT"
-
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.ver.outputs.tag }}
-          generate_release_notes: true
-          body: ${{ steps.notes.outputs.body }}
+          # 正文由下一步用 API 写，不让 action 生成 notes（它生成的是模板那一段，
+          # 三轮下来证明 body input 传不进发布页）。
+          generate_release_notes: false
           # 漏传任何一个 asset 都会让"在线更新"或"全新安装"其中一条断在半路，
           # 所以宁可直接失败，也不要发一个看起来成功的半成品 release。
           fail_on_unmatched_files: true
@@ -168,23 +97,80 @@ jobs:
             dist/release/versions.json
             dist/release/sha256sums.txt
 
-      # 发布完回读一次线上正文：上一版就是"workflow 成功、发布页却没有说明"，
-      # 只有对着 API 校验才发现。带不上 tag message 就 red，别让它假装成功。
-      - name: Verify the published body
+      # tag message（git tag -a -m 写的那段人话）才是发布说明，GitHub 不会把它
+      # 自己搬到发布页；step output -> with: 的正文传了三版都没生效，所以这里
+      # 发布完直接对 release 打 PATCH。首行对不上就 red，并留下 annotation 证据。
+      - name: Write the announcement into the release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ steps.ver.outputs.tag }}
+          REPO: ${{ github.repository }}
         run: |
-          subject=$(git tag -l --format='%(contents)' "$TAG" | sed '/^[[:space:]]*$/d' | head -1)
-          body=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
-                   "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/tags/$TAG" \
-                   | python3 -c 'import json,sys;print(json.load(sys.stdin).get("body",""))')
-          if [ -z "$body" ]; then
-            echo "线上 release 正文取不到（$TAG）" >&2
-            exit 1
-          fi
-          if ! printf '%s' "$body" | grep -Fq -- "$subject"; then
-            echo "线上正文里没有 tag message（首行应为：$subject）" >&2
-            exit 1
-          fi
-          echo "发布页正文已带上 tag message（$(printf '%s' "$body" | wc -c) 字节）"
+          git fetch --quiet --force --tags origin \
+            || git fetch --force origin "refs/tags/$TAG:refs/tags/$TAG"
+          python3 - <<'PY'
+          import json, os, subprocess, sys, urllib.request
+
+          tag, repo, tok = os.environ["TAG"], os.environ["REPO"], os.environ["GH_TOKEN"]
+          dry = os.environ.get("DRY_RUN") == "1"
+          err = lambda m: (print(f"::error::{m}"), sys.exit(1))[0]
+
+          kind = subprocess.run(["git", "cat-file", "-t", f"refs/tags/{tag}"],
+                                capture_output=True, text=True).stdout.strip()
+          if kind != "tag":
+              err(f"tag {tag} 不是 annotated tag（类型 {kind or '无'}），发版请用 git tag -a -m …")
+          msg = subprocess.run(["git", "tag", "-l", f"--format=%(contents)", tag],
+                               capture_output=True, text=True).stdout.rstrip("\n")
+          if not msg.strip():
+              err(f"tag {tag} 的 message 是空的，发布页就没有这一版的说明")
+
+          tpl = f"""安装（Linux/macOS，不含任何模型/工具/agent 配置，全新安装或升级代码均可）：
+
+          ```sh
+          curl -fsSL https://github.com/{repo}/releases/latest/download/agent-service-setup.sh | sh
+          ```
+
+          Windows PowerShell：
+
+          ```powershell
+          irm https://github.com/{repo}/releases/latest/download/agent-service-setup.ps1 | iex
+          ```
+
+          已经装过的实例**不用重跑安装脚本**：安装时预置的更新源就是本 release，
+          页面上的 `versions.json` + `release.tar.gz` 就是「检查更新 → 更新」取的两样东西。
+
+          校验：`sha256sum -c sha256sums.txt`（asset 与本 release 同级）。"""
+          prev = subprocess.run(["git", "describe", "--tags", "--abbrev=0", f"{tag}^"],
+                                capture_output=True, text=True).stdout.strip()
+          body = msg + "\n\n" + tpl
+          if prev and prev != tag:
+              body += f"\n\n**Full Changelog**: https://github.com/{repo}/compare/{prev}...{tag}"
+          open("/tmp/release-body.md", "w", encoding="utf-8").write(body + "\n")
+
+          if dry:
+              print(body)
+              sys.exit(0)
+
+          api = f"https://api.github.com/repos/{repo}/releases/tags/{tag}"
+          hdr = {"Authorization": f"Bearer {tok}", "Accept": "application/vnd.github+json",
+                 "User-Agent": "agents-release"}
+          try:
+              rel = json.load(urllib.request.urlopen(urllib.request.Request(api, headers=hdr)))
+              req = urllib.request.Request(api, headers={**hdr, "Content-Type": "application/json"},
+                                           data=json.dumps({"body": body}).encode(), method="PATCH")
+              json.load(urllib.request.urlopen(req))
+              back = json.load(urllib.request.urlopen(urllib.request.Request(api, headers=hdr)))
+          except Exception as exc:
+              err(f"写发布正文失败：{exc}")
+          got = back.get("body") or ""
+          subject = next((l for l in msg.splitlines() if l.strip()), "")
+          assets = {a["name"] for a in back.get("assets", [])}
+          need = {"agent-service-setup.sh", "agent-service-setup.ps1", "release.tar.gz",
+                  "versions.json", "sha256sums.txt"}
+          print(f"::notice::发布正文 {len(got.encode())} 字节 / assets {sorted(assets)}")
+          if subject not in got:
+              err(f"线上正文里没有 tag message 首行（{subject}）")
+          if not need <= assets:
+              err(f"发布缺 asset：{sorted(need - assets)}")
+          print(f"发布页正文已写入 tag message（{len(got.encode())} 字节），五个 asset 齐")
+          PY
