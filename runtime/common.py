@@ -89,9 +89,62 @@ def utc_now_iso() -> str:
     )
 
 
+#: State backing :func:`session_timestamp`.  One second of resolution is enough
+#: for a human typing, but not for a machine fanning out: one ``talk_to`` call
+#: naming the same target three times starts three sub-agents in the same second,
+#: and if the stamp repeats so does the sub-session directory -- two sub-agents
+#: then read and rewrite one another's ``conversation.json``.  Advancing the
+#: stamp instead of widening the name keeps the ``YYMMDD_HHmmss`` shape (and with
+#: it the lexicographic ordering of session directories).
+#:
+#: The lock is not redundant with the GIL: read-modify-write on the counter spans
+#: several bytecodes, and the exact moment a fan-out thread is preempted is the
+#: moment this has to get right.  An uncontended lock costs far less than the
+#: ``strftime`` below it.
+_session_stamp_lock = threading.Lock()
+_last_session_stamp: Optional[datetime.datetime] = None
+
+
 def session_timestamp() -> str:
-    """Return a compact session-style timestamp ``YYMMDD_HHmmss``."""
-    return datetime.datetime.now().strftime("%y%m%d_%H%M%S")
+    """Return a compact session-style timestamp ``YYMMDD_HHmmss``.
+
+    Successive calls never return the same value: a stamp that is not newer than
+    the one already issued is advanced by one second.  The drift is self-healing
+    -- the real clock is the lower bound, so a burst of nested calls borrows a
+    few future seconds and gives them back as soon as wall time catches up --
+    and nothing in this codebase reads a time *out of* a session id (session
+    listings sort on ``created_at`` / ``last_activity``, taken from turn
+    timestamps), so an id a few seconds ahead of the clock is inert.
+
+    Scope: session and sub-session **directory names** only.  Wall-clock stamps
+    that are parsed back into instants elsewhere -- the build/version stamp in
+    ``handler_api._parse_build_version``, the remote-env build stamp -- must keep
+    using a plain ``datetime.now()``: a future-dated version stamp would really
+    do harm there.
+    """
+    global _last_session_stamp
+    # Whole seconds only: the stamp has no sub-second part, so keeping the
+    # microseconds here would make every real-clock call look "newer" than the
+    # last one and defeat the comparison below.
+    now = datetime.datetime.now().replace(microsecond=0)
+    with _session_stamp_lock:
+        last = _last_session_stamp
+        if last is not None and now <= last:
+            now = last + datetime.timedelta(seconds=1)
+        _last_session_stamp = now
+    return now.strftime("%y%m%d_%H%M%S")
+
+
+def reset_session_timestamp() -> None:
+    """Forget the last issued stamp.
+
+    Tests that pin or fake the clock need this: the counter would otherwise
+    carry a frozen test's borrowed seconds into the next test, quietly pushing
+    its session ids into the future.
+    """
+    global _last_session_stamp
+    with _session_stamp_lock:
+        _last_session_stamp = None
 
 
 def parse_iso_timestamp(value: Optional[str]) -> Optional[datetime.datetime]:

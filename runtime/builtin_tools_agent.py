@@ -53,6 +53,47 @@ def _make_sub_context_manager(context_manager, parent_session_id: str):
     return sub_cm
 
 
+#: How many stamps one sub-session allocation may try before giving up.
+_SUB_SESSION_ATTEMPTS = 4
+
+
+def _allocate_sub_session_id(context_manager, parent_session_id: str,
+                             make_session_id) -> str:
+    """Return a SubAgent session id whose directory has just been created.
+
+    ``make_session_id`` receives a fresh :func:`session_timestamp` and returns
+    the full child id (``{parent}-sub_...`` / ``{parent}-talk_...``).
+
+    The stamp is monotonic per process, so two concurrent nested calls can no
+    longer name the same directory.  Claiming the directory anyway is the
+    cheap way to learn when that assumption does not hold: each process keeps
+    its own stamp counter, so a web API and a CLI can still pick the same id in
+    the same second, and a directory from an earlier run can already be there.
+    The failure being prevented is expensive and silent -- two sub-agents
+    sharing one ``conversation.json`` each persist their own turns on top of a
+    read of the other's, so both histories end up holding turns the agent never
+    saw, and every later round of each is conditioned on the other's turns.
+    ``makedirs(exist_ok=False)`` turns that into a retry, and after a few
+    retries into an error the caller can see.
+    """
+    root = _make_sub_context_manager(context_manager, parent_session_id)._chats_dir
+    last_dir = None
+    for _ in range(_SUB_SESSION_ATTEMPTS):
+        sub_session_id = make_session_id(session_timestamp())
+        sub_dir = os.path.join(
+            root, sub_session_id[len(parent_session_id) + 1:]
+        )
+        try:
+            os.makedirs(sub_dir, exist_ok=False)
+            return sub_session_id
+        except FileExistsError:
+            last_dir = sub_dir
+    raise OSError(
+        f"SubAgent session directory already exists: {last_dir} "
+        f"({parent_session_id})"
+    )
+
+
 def _consume_sub_agent_stream(runtime, request, *, cancel_event,
                               context_compressor, agent_id, chunks,
                               collected_msgs, persister, sse_callback,
@@ -260,8 +301,13 @@ def _make_delegate_fn(runtime, thread_local):
                     except Exception as load_err:
                         logger.warning("delegate: 恢复 SubAgent 会话历史失败: %s", load_err)
             elif session_id is not None:
-                sub_ts = session_timestamp()
-                sub_session_id = f"{session_id}-sub_{sub_ts}"
+                if context_manager is not None:
+                    sub_session_id = _allocate_sub_session_id(
+                        context_manager, session_id,
+                        lambda ts: f"{session_id}-sub_{ts}",
+                    )
+                else:
+                    sub_session_id = f"{session_id}-sub_{session_timestamp()}"
                 if context:
                     messages.append(Message(role="system", content=context))
 
@@ -515,8 +561,18 @@ def _make_talk_to_fn(runtime, thread_local):
             # 生成子 session_id（每个 agent 独立）
             sub_session_id = None
             if parent_session_id is not None:
-                sub_ts = session_timestamp()
-                sub_session_id = f"{parent_session_id}-talk_{sub_ts}_{agent_id}"
+                if context_manager is not None:
+                    # Naming the same target several times in one call is legal;
+                    # the monotonic stamp is what keeps those runs from sharing
+                    # one sub-session (and so one conversation.json).
+                    sub_session_id = _allocate_sub_session_id(
+                        context_manager, parent_session_id,
+                        lambda ts: f"{parent_session_id}-talk_{ts}_{agent_id}",
+                    )
+                else:
+                    sub_session_id = (
+                        f"{parent_session_id}-talk_{session_timestamp()}_{agent_id}"
+                    )
 
             # Inherit the parent's complete request context.  In particular,
             # keep session_dir and the parent's user_message_timestamp so file
@@ -732,7 +788,6 @@ def _make_talk_to_fn(runtime, thread_local):
             result = "".join(chunks)
 
             return (agent_id, nickname, result, persistence_info)
-
         # 第二阶段：并行执行所有 agent 推理
         all_results: list[tuple[str, str, str, object]] = []
         with ThreadPoolExecutor(max_workers=min(len(resolved), 8)) as executor:
