@@ -27,6 +27,9 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.inputs.tag || github.ref }}
+          # tag message 存在 tag 对象里，默认只 fetch tag 指向的那个 commit 时
+          # 本地没有这个对象，%(contents) 会取到空 —— 正文就静默丢了。
+          fetch-depth: 0
 
       - name: Resolve version
         id: ver
@@ -80,11 +83,74 @@ jobs:
             echo '在线更新源（已装实例）：`'$(python3 -c 'import json;print(json.load(open("dist/release/versions.json"))["source"])')'`'
           } >> "$GITHUB_STEP_SUMMARY"
 
+      # 重打同一个 tag 时先把上一次的 release 删掉：同一 tag 名下它会被就地复用，
+      # 旧正文/旧 asset 混进来最难查。删掉重建，发布页就等于本次构建。
+      - name: Drop a previous release for this tag
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.ver.outputs.tag }}
+        run: |
+          id=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
+                "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/tags/$TAG" 2>/dev/null \
+                | python3 -c 'import json,sys;print(json.load(sys.stdin).get("id",""))' 2>/dev/null || true)
+          if [ -n "$id" ]; then
+            curl -fsSL -X DELETE -H "Authorization: Bearer $GH_TOKEN" \
+                 "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/$id" > /dev/null
+            echo "已删除 $TAG 的旧 release（id $id）"
+          else
+            echo "$TAG 没有旧 release"
+          fi
+
+      # 发布页正文 = tag message（git tag -a -m 写的那段人话）+ 固定的安装模板。
+      # tag message 在网页上没有别处能读，不发进 release 就等于没写。
+      - name: Compose release notes
+        id: notes
+        env:
+          TAG: ${{ steps.ver.outputs.tag }}
+        run: |
+          msg=$(git tag -l --format='%(contents)' "$TAG")
+          : > /tmp/release-body.md
+          if [ -n "$msg" ]; then
+            printf '%s\n\n' "$msg" >> /tmp/release-body.md
+          else
+            echo "警告：tag $TAG 取不到 message（轻量 tag，或 fetch 没带 tag 对象）" >&2
+          fi
+          cat >> /tmp/release-body.md <<'TPL'
+          安装（Linux/macOS，不含任何模型/工具/agent 配置，全新安装或升级代码均可）：
+
+          ```sh
+          curl -fsSL https://github.com/${{ github.repository }}/releases/latest/download/agent-service-setup.sh | sh
+          ```
+
+          Windows PowerShell：
+
+          ```powershell
+          irm https://github.com/${{ github.repository }}/releases/latest/download/agent-service-setup.ps1 | iex
+          ```
+
+          已经装过的实例**不用重跑安装脚本**：安装时预置的更新源就是本 release，
+          页面上的 `versions.json` + `release.tar.gz` 就是「检查更新 → 更新」取的两样东西。
+
+          校验：`sha256sum -c sha256sums.txt`（asset 与本 release 同级）。
+          TPL
+          # 正文塌了不能让发布看起来成功：安装说明是装的入口。
+          if [ ! -s /tmp/release-body.md ] || [ "$(wc -c < /tmp/release-body.md)" -lt 200 ]; then
+            echo "发布正文异常（$(wc -c < /tmp/release-body.md) 字节）" >&2
+            exit 1
+          fi
+          cat /tmp/release-body.md
+          {
+            echo 'body<<RELEASE_BODY_EOF'
+            cat /tmp/release-body.md
+            echo 'RELEASE_BODY_EOF'
+          } >> "$GITHUB_OUTPUT"
+
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.ver.outputs.tag }}
           generate_release_notes: true
+          body: ${{ steps.notes.outputs.body }}
           # 漏传任何一个 asset 都会让"在线更新"或"全新安装"其中一条断在半路，
           # 所以宁可直接失败，也不要发一个看起来成功的半成品 release。
           fail_on_unmatched_files: true
@@ -94,20 +160,3 @@ jobs:
             dist/release/release.tar.gz
             dist/release/versions.json
             dist/release/sha256sums.txt
-          body: |
-            安装（Linux/macOS，不含任何模型/工具/agent 配置，全新安装或升级代码均可）：
-
-            ```sh
-            curl -fsSL https://github.com/${{ github.repository }}/releases/latest/download/agent-service-setup.sh | sh
-            ```
-
-            Windows PowerShell：
-
-            ```powershell
-            irm https://github.com/${{ github.repository }}/releases/latest/download/agent-service-setup.ps1 | iex
-            ```
-
-            已经装过的实例**不用重跑安装脚本**：安装时预置的更新源就是本 release，
-            页面上的 `versions.json` + `release.tar.gz` 就是「检查更新 → 更新」取的两样东西。
-
-            校验：`sha256sum -c sha256sums.txt`（asset 与本 release 同级）。
