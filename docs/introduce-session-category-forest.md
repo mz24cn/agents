@@ -83,7 +83,7 @@ LLM 不可用时回退高频词命名，并用中文 n-gram 重叠拼接相邻�
 - **标签编辑**：`set_session_labels()` 整组替换 index.json 的 `labels`（前后端同一套分隔符语义：半/全角逗号与空白），`_sync_tree_labels()` 随即在标签根增删挂载；`_apply_session_facts()` 按 index 已有标签增量补挂，保证自动压缩与手动重生的挂载一致。
 - **会话删除**：`remove_session_from_tree()` 从所有末级移除、剪除空分类并重算祖先计数；结构性根（终端、标签、历史）即使空也保留。
 
-契约内容写在 `_apply_session_facts` 的 docstring 中，由 `tests/test_session_fact_roots.py` 强制：
+契约内容写在 `_apply_session_facts` 的 docstring 中，由 `tests/runtime/test_session_fact_roots.py` 强制：
 
 1. **按根类型的不变量测试**——主题根中的每个会话必须同时出现在所有非终端根下。新增任何分类体系/森林根时，若挂载路径忘记补挂，测试直接失败。
 2. **自动/手动等价测试**——同一会话分别经轮末自动压缩与手动重生成两条路径处理后，主题 leaf 路径、工作区副本路径、月份成员必须逐项相等。

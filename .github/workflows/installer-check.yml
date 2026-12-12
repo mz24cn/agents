@@ -43,7 +43,7 @@ jobs:
         run: npm test
 
   # 前后端接口契约：web/src/lib/api.js 的每个 /v1 调用点都要在后端路由表里命中同一动词
-  # （tests/test_frontend_api_paths.py），外加路由表自身不烂（test_route_table_guard.py）。
+  # （tests/contract/test_frontend_api_paths.py），外加路由表自身不烂（tests/contract/test_route_table_guard.py）。
   # 这两个守卫跨 web/ 与 runtime/，所以不在任何带 paths 过滤的 job 里 —— 本工作流对
   # 每次 push / PR 全量触发，覆盖 web/、共享配置与后端路由三处改动。
   # 只跑这两个文件，不跑整套后端测试（CI 目前还没有后端测试 job，那是另一件事）。
@@ -58,7 +58,7 @@ jobs:
       - name: Install pytest
         run: python3 -m pip install --quiet pytest
       - name: Frontend/backend path contract + route table guard
-        run: python3 -m pytest tests/test_frontend_api_paths.py tests/test_route_table_guard.py -q
+        run: python3 -m pytest tests/contract/test_frontend_api_paths.py tests/contract/test_route_table_guard.py -q
 
   smoke:
     runs-on: ubuntu-latest

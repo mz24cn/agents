@@ -143,7 +143,7 @@ Setup / Tools 页面里客户端工具带紫色 `CLIENT` 徽标，表单不再�
 规范集中在 [`runtime/client_tools.py`](../runtime/client_tools.py)（名称、描述、参数 Schema），
 并作为**内置工具**在启动时注册（`runtime/builtin_tools_misc.py` 的 `ASKUSER_TOOL_CONFIG`），
 两端各自实现：浏览器 `web/src/lib/client-tools.js` + `web/src/components/chat/AskUserDialog.svelte`，
-终端 `tui/client_tools.py` + `tui/ui.py` 的 `QuestionModal`。`tests/test_client_tool_catalogue.py`
+终端 `tui/client_tools.py` + `tui/ui.py` 的 `QuestionModal`。`tests/contract/test_client_tool_catalogue.py`
 把三者的名称、参数和返回文案钉在一起，防止漂移。
 
 **`AskUser`——只有用户能拍板的事，由模型自己来问。** 参数：`question`（问题描述）、
@@ -186,10 +186,10 @@ Setup / Tools 页面里客户端工具带紫色 `CLIENT` 徽标，表单不再�
   服务端 function 工具 `workspace_stats`、预注册客户端工具 `list_dir`、会话内即时声明的 `read_local_file`。
   第一轮模型并行调用服务端与客户端两侧，服务端结果当场执行、客户端结果交回本地执行；
   第二轮不带 `client_tools`（服务端从会话 meta 恢复）带同一个 `session_id` 续跑。
-- `tests/test_client_side_tools.py`：模型侧用一段本地 SSE 假端点驱动真实循环，覆盖
+- `tests/runtime/test_client_side_tools.py`：模型侧用一段本地 SSE 假端点驱动真实循环，覆盖
   注册校验、`/v1/tools/call` 不执行、混合并行轮的服务端半边执行、交回轮不执行客户端工具、
   会话 meta 持久化与恢复、会话内即时工具遮蔽注册表同名工具等。
-- `tests/test_example_client_side_tools.py`：给示例脚本接一个本地模型端点，验证客户端确实本地执行、
+- `tests/examples/test_example_client_side_tools.py`：给示例脚本接一个本地模型端点，验证客户端确实本地执行、
   并行调用确实横跨两侧、会话 meta 确实持久化了即时声明的客户端工具。
 
 ## 七、把内窥服务换成客户端工具：在线调试器
@@ -211,7 +211,7 @@ Setup / Tools 页面里客户端工具带紫色 `CLIENT` 徽标，表单不再�
 崩溃时 `report()` 在**事发线程**里打包快照，连同提示词一次 `POST /v1/infer` 交给 agent；
 模型想深挖时发出的 `debugger_*` 调用被交回事发进程本地执行，结果带同一个 `session_id` 续跑——
 **没有监听端口、没有 CLI 调用**，跨线程/跨进程的边界由会话续跑承载。
-`tests/test_online_debugger.py` 用假模型端点验证：模型两次交回、两次都在本地执行、
+`tests/accessories/test_online_debugger.py` 用假模型端点验证：模型两次交回、两次都在本地执行、
 三次请求都带同一个 `session_id`、最终报告交回宿主。
 
 同一份实现另有 JavaScript 版 [`accessories/online_debugger.js`](../accessories/online_debugger.js)：

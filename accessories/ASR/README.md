@@ -515,9 +515,9 @@ curl -s -X POST --data-binary @./test.mp3 "localhost:7996/transcribe?format=mp3"
 | `../../tests/test_asr_*.py` | 89 项测试（见下） |
 
 ```bash
-cd /cc/agents && python -m pytest tests/test_asr_streaming.py tests/test_asr_multisession.py \
-    tests/test_asr_speaker.py tests/test_asr_preroll.py tests/test_asr_switch.py \
-    tests/test_asr_bridge.py -q
+cd /cc/agents && python -m pytest tests/accessories/test_asr_streaming.py tests/accessories/test_asr_multisession.py \
+    tests/accessories/test_asr_speaker.py tests/accessories/test_asr_preroll.py tests/accessories/test_asr_switch.py \
+    tests/accessories/test_asr_bridge.py -q
 ```
 
 用 `mock` 引擎，不加载任何模型：VAD 状态机、WS 协议、HTTP 转写、mp3 解码、断线补发、
