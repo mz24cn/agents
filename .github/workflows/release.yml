@@ -109,7 +109,7 @@ jobs:
           git fetch --quiet --force --tags origin \
             || git fetch --force origin "refs/tags/$TAG:refs/tags/$TAG"
           python3 - <<'PY'
-          import json, os, subprocess, sys, urllib.request
+          import json, os, subprocess, sys, urllib.error, urllib.request
 
           tag, repo, tok = os.environ["TAG"], os.environ["REPO"], os.environ["GH_TOKEN"]
           dry = os.environ.get("DRY_RUN") == "1"
@@ -119,7 +119,7 @@ jobs:
                                 capture_output=True, text=True).stdout.strip()
           if kind != "tag":
               err(f"tag {tag} 不是 annotated tag（类型 {kind or '无'}），发版请用 git tag -a -m …")
-          msg = subprocess.run(["git", "tag", "-l", f"--format=%(contents)", tag],
+          msg = subprocess.run(["git", "tag", "-l", "--format=%(contents)", tag],
                                capture_output=True, text=True).stdout.rstrip("\n")
           if not msg.strip():
               err(f"tag {tag} 的 message 是空的，发布页就没有这一版的说明")
@@ -151,17 +151,32 @@ jobs:
               print(body)
               sys.exit(0)
 
-          api = f"https://api.github.com/repos/{repo}/releases/tags/{tag}"
+          by_tag = f"https://api.github.com/repos/{repo}/releases/tags/{tag}"
           hdr = {"Authorization": f"Bearer {tok}", "Accept": "application/vnd.github+json",
                  "User-Agent": "agents-release"}
-          try:
-              rel = json.load(urllib.request.urlopen(urllib.request.Request(api, headers=hdr)))
-              req = urllib.request.Request(api, headers={**hdr, "Content-Type": "application/json"},
-                                           data=json.dumps({"body": body}).encode(), method="PATCH")
-              json.load(urllib.request.urlopen(req))
-              back = json.load(urllib.request.urlopen(urllib.request.Request(api, headers=hdr)))
-          except Exception as exc:
-              err(f"写发布正文失败：{exc}")
+
+          def call(url, method=None, payload=None, step=""):
+              # 改正文只有 PATCH /releases/{id} 这个端点，/releases/tags/<tag> 只能 GET，
+              # 直接 PATCH 它会 404。
+              h = dict(hdr)
+              data = None
+              if payload is not None:
+                  h["Content-Type"] = "application/json"
+                  data = json.dumps(payload).encode()
+              try:
+                  resp = urllib.request.urlopen(urllib.request.Request(url, headers=h, data=data, method=method))
+                  raw = resp.read().decode()
+                  return json.loads(raw) if raw.strip() else {}
+              except urllib.error.HTTPError as exc:
+                  detail = exc.read().decode(errors="replace")[:200]
+                  err(f"{step} 失败 HTTP {exc.code} {url} :: {detail}")
+              except Exception as exc:  # noqa: BLE001
+                  err(f"{step} 失败：{exc} ({url})")
+
+          rel = call(by_tag, step="读取 release")
+          rel = call(f"https://api.github.com/repos/{repo}/releases/{rel['id']}",
+                     method="PATCH", payload={"body": body}, step="写正文")
+          back = call(by_tag, step="回读 release")
           got = back.get("body") or ""
           subject = next((l for l in msg.splitlines() if l.strip()), "")
           assets = {a["name"] for a in back.get("assets", [])}
