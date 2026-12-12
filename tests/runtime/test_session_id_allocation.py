@@ -8,6 +8,7 @@ issues several ids inside a single second.
 """
 
 import datetime
+import json
 import os
 import re
 import types
@@ -15,9 +16,19 @@ import types
 import pytest
 
 from runtime import common
-from runtime.builtin_tools_agent import _allocate_sub_session_id
-from runtime.common import reset_session_timestamp, session_timestamp
+from runtime.builtin_tools import _thread_local
+from runtime.builtin_tools_agent import (
+    _allocate_sub_session_id,
+    _make_talk_to_fn,
+)
+from runtime.common import (
+    clear_request_context,
+    reset_session_timestamp,
+    session_timestamp,
+    set_request_context,
+)
 from runtime.context_manager import ContextManager
+from runtime.models import Message
 
 STAMP_RE = re.compile(r"^\d{6}_\d{6}$")
 
@@ -28,6 +39,44 @@ def _fresh_stamp_counter():
     reset_session_timestamp()
     yield
     reset_session_timestamp()
+
+
+class FakeAgentManager:
+    def __init__(self, agents):
+        self.agents = {agent["agent_id"]: agent for agent in agents}
+
+    def get(self, key):
+        for agent in self.agents.values():
+            if agent.get("nickname") == key:
+                return agent
+        return self.agents.get(key)
+
+
+class RecordingRuntime:
+    """Answers with a marker naming the sub-session it was asked under.
+
+    Cross-wired persistence shows up as a reply that names a *different*
+    session, which is what these tests look for.
+    """
+
+    def __init__(self):
+        self.session_ids = []
+
+    def infer_stream(self, request, cancel_event=None, on_round_complete=None,
+                     on_context_overflow=None):
+        session_id = getattr(_thread_local, "session_id", None)
+        self.session_ids.append(session_id)
+        yield Message(role="assistant", content=f"answer for {session_id}")
+
+
+def _agent(agent_id, nickname):
+    return {
+        "agent_id": agent_id,
+        "nickname": nickname,
+        "model_id": "m",
+        "tool_ids": [],
+        "system_prompt": "",
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -152,3 +201,82 @@ def test_allocate_sub_session_id_keeps_nested_parents_nested(tmp_path):
     assert os.path.isdir(os.path.join(
         str(tmp_path), parent, "talk_261201_120000_coder", short,
     ))
+
+
+# ---------------------------------------------------------------------------
+# talk_to fan-out: the regression this all exists for
+# ---------------------------------------------------------------------------
+
+def _talk_to_setup(tmp_path, runtime):
+    cm = ContextManager(infer_fn=lambda req: None, chats_dir=str(tmp_path))
+    parent = cm.create_session()
+    set_request_context(
+        agent_manager=FakeAgentManager([_agent("coder", "Coder")]),
+        agent_id="caller",
+        context_manager=cm,
+        session_id=parent,
+    )
+    return cm, parent
+
+
+def _read_turns(tmp_path, parent, short):
+    path = os.path.join(str(tmp_path), parent, short, "conversation.json")
+    with open(path, encoding="utf-8") as handle:
+        return json.load(handle)["messages"]
+
+
+def test_same_target_named_three_times_gets_three_conversations(tmp_path):
+    runtime = RecordingRuntime()
+    _cm, parent = _talk_to_setup(tmp_path, runtime)
+    talk_to = _make_talk_to_fn(runtime, _thread_local)
+    try:
+        output = talk_to(["Coder", "Coder", "Coder"], "same question")
+    finally:
+        clear_request_context(list(_thread_local.__dict__.keys()))
+
+    # Three sub-agents, three distinct sessions.
+    assert len(runtime.session_ids) == 3
+    assert len(set(runtime.session_ids)) == 3
+
+    # Three results in the reply, none of them a copy of another.
+    lines = [line for line in output.splitlines() if line.strip()]
+    assert len(lines) == 3
+    answers = [line.split("answer for ")[1] for line in lines]
+    assert len(set(answers)) == 3
+    assert set(answers) == set(runtime.session_ids)
+
+    # Each sub-session's file holds only its own turns: the marker inside every
+    # assistant turn names the session that file belongs to, and no other.
+    shorts = [sid[len(parent) + 1:] for sid in runtime.session_ids]
+    assert sorted(shorts) == sorted(
+        name for name in os.listdir(os.path.join(str(tmp_path), parent))
+        if name.startswith("talk_")
+    )
+    for short in shorts:
+        full = f"{parent}-{short}"
+        turns = _read_turns(tmp_path, parent, short)
+        assistant = [t for t in turns if t.get("role") == "assistant"]
+        assert assistant, f"no assistant turn persisted in {short}"
+        for turn in assistant:
+            text = json.dumps(turn, ensure_ascii=False)
+            assert full in text
+            for other in runtime.session_ids:
+                if other != full:
+                    assert other not in text
+
+
+def test_results_stay_in_argument_position_when_one_target_is_missing(tmp_path):
+    """Ordering is per argument slot, so a duplicate target cannot displace it."""
+    runtime = RecordingRuntime()
+    _cm, _parent = _talk_to_setup(tmp_path, runtime)
+    talk_to = _make_talk_to_fn(runtime, _thread_local)
+    try:
+        output = talk_to(["Coder", "Ghost", "Coder"], "question")
+    finally:
+        clear_request_context(list(_thread_local.__dict__.keys()))
+
+    lines = [line for line in output.splitlines() if line.strip()]
+    assert len(lines) == 3
+    assert "does not exist" in lines[1]
+    assert lines[0].startswith("**Coder**") and lines[2].startswith("**Coder**")
+    assert lines[0] != lines[2]

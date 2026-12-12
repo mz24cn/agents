@@ -788,29 +788,36 @@ def _make_talk_to_fn(runtime, thread_local):
             result = "".join(chunks)
 
             return (agent_id, nickname, result, persistence_info)
+
         # 第二阶段：并行执行所有 agent 推理
-        all_results: list[tuple[str, str, str, object]] = []
+        #
+        # 每个目标按它在 agents 参数中的位置记账，而不是按 agent_id。同一个 agent
+        # 完全可以在一次调用里出现多次（三份并行任务），而 tool_use_id 标识的也只是
+        # 这一次 talk_to 调用本身，两者都区分不开目标；以 agent_id 建索引会把三份不同
+        # 的答案塌成最后一份、再原样打印三行，调用方读到的是“三方意见一致”的假共识。
+        all_results: list[tuple[int, str, str, str, object]] = []
         with ThreadPoolExecutor(max_workers=min(len(resolved), 8)) as executor:
             future_map = {}
-            for name, agent in resolved:
+            for index, (name, agent) in enumerate(resolved):
                 future = executor.submit(run_one, name, agent)
-                future_map[future] = name
+                future_map[future] = (index, name)
 
             for future in as_completed(future_map):
+                index, name = future_map[future]
                 try:
                     agent_id, nickname, result, persisted = future.result()
-                    all_results.append((agent_id, nickname, result, persisted))
+                    all_results.append((index, agent_id, nickname, result, persisted))
                 except Exception as exc:
-                    name = future_map[future]
-                    all_results.append((name, name, f"Error: {exc}", None))
+                    all_results.append((index, name, name, f"Error: {exc}", None))
 
         # 按原始 agents 参数顺序排列结果
-        result_by_agent = {agent_id: (nickname, result)
-                           for agent_id, nickname, result, _ in all_results}
+        result_by_index = {index: (nickname, result)
+                           for index, _, nickname, result, _ in all_results}
         ordered: list[str] = []
-        for name, agent in resolved:
+        for index, (name, agent) in enumerate(resolved):
             aid = agent["agent_id"] if agent else name
-            nickname, result = result_by_agent.get(aid, (name, "Error: Agent not found."))
+            nickname, result = result_by_index.get(
+                index, (name, "Error: Agent not found."))
             ordered.append(f"**{nickname}** ({aid}): {result}")
 
         # 推送结束帧
