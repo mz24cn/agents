@@ -27,9 +27,6 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.inputs.tag || github.ref }}
-          # tag message 存在 tag 对象里，默认只 fetch tag 指向的那个 commit 时
-          # 本地没有这个对象，%(contents) 会取到空 —— 正文就静默丢了。
-          fetch-depth: 0
 
       - name: Resolve version
         id: ver
@@ -108,13 +105,25 @@ jobs:
         env:
           TAG: ${{ steps.ver.outputs.tag }}
         run: |
-          msg=$(git tag -l --format='%(contents)' "$TAG")
-          : > /tmp/release-body.md
-          if [ -n "$msg" ]; then
-            printf '%s\n\n' "$msg" >> /tmp/release-body.md
-          else
-            echo "警告：tag $TAG 取不到 message（轻量 tag，或 fetch 没带 tag 对象）" >&2
+          # checkout 不保证把 tag 对象带到 runner（fetch-depth: 0 也不保证有 tag ref），
+          # 没有 tag ref 时 git tag -l 取到空字符串，正文就静默只剩安装模板。
+          git fetch --quiet --force origin "refs/tags/$TAG:refs/tags/$TAG" \
+            || git fetch --quiet --force --tags origin
+          # 轻量 tag 的 %(contents) 会退回 commit message，正文就不是发布说明而是提交记录；
+          # 发版只认 annotated tag。
+          kind=$(git cat-file -t "refs/tags/$TAG" 2>/dev/null || echo "无")
+          if [ "$kind" != "tag" ]; then
+            echo "tag $TAG 不是 annotated tag（类型 $kind），发版请用 git tag -a -m …" >&2
+            exit 1
           fi
+          msg=$(git tag -l --format='%(contents)' "$TAG")
+          if [ -z "$msg" ]; then
+            echo "tag $TAG 取不到 message —— 发版必须用 annotated tag（git tag -a -m …）。" >&2
+            echo "正文里只剩安装模板的话，发布页就没有「这一版做了什么」。" >&2
+            exit 1
+          fi
+          : > /tmp/release-body.md
+          printf '%s\n\n' "$msg" >> /tmp/release-body.md
           cat >> /tmp/release-body.md <<'TPL'
           安装（Linux/macOS，不含任何模型/工具/agent 配置，全新安装或升级代码均可）：
 
@@ -133,11 +142,9 @@ jobs:
 
           校验：`sha256sum -c sha256sums.txt`（asset 与本 release 同级）。
           TPL
-          # 正文塌了不能让发布看起来成功：安装说明是装的入口。
-          if [ ! -s /tmp/release-body.md ] || [ "$(wc -c < /tmp/release-body.md)" -lt 200 ]; then
-            echo "发布正文异常（$(wc -c < /tmp/release-body.md) 字节）" >&2
-            exit 1
-          fi
+          # 正文里必须真的带上 tag message 的首行，否则这一步不算成功。
+          subject=$(printf '%s\n' "$msg" | sed '/^[[:space:]]*$/d' | head -1)
+          grep -Fq -- "$subject" /tmp/release-body.md
           cat /tmp/release-body.md
           {
             echo 'body<<RELEASE_BODY_EOF'
@@ -160,3 +167,24 @@ jobs:
             dist/release/release.tar.gz
             dist/release/versions.json
             dist/release/sha256sums.txt
+
+      # 发布完回读一次线上正文：上一版就是"workflow 成功、发布页却没有说明"，
+      # 只有对着 API 校验才发现。带不上 tag message 就 red，别让它假装成功。
+      - name: Verify the published body
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.ver.outputs.tag }}
+        run: |
+          subject=$(git tag -l --format='%(contents)' "$TAG" | sed '/^[[:space:]]*$/d' | head -1)
+          body=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
+                   "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/tags/$TAG" \
+                   | python3 -c 'import json,sys;print(json.load(sys.stdin).get("body",""))')
+          if [ -z "$body" ]; then
+            echo "线上 release 正文取不到（$TAG）" >&2
+            exit 1
+          fi
+          if ! printf '%s' "$body" | grep -Fq -- "$subject"; then
+            echo "线上正文里没有 tag message（首行应为：$subject）" >&2
+            exit 1
+          fi
+          echo "发布页正文已带上 tag message（$(printf '%s' "$body" | wc -c) 字节）"
