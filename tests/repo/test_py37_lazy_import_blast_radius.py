@@ -20,9 +20,10 @@ They were not. The chain, in code:
      request died in socketserver with no HTTP answer at all -- and the session
      directory from step 1 stayed behind as an orphan: registered in index.json,
      never any conversation.json.
-  4. The client retried within the same second (session ids have one-second
-     resolution, so the id repeats), hit ``os.path.exists`` at
-     context_manager.py:2051, and the *user* was told the directory exists -- the
+  4. The client retried and landed on the same id (ids carry one-second
+     resolution and the monotonic counter lives per process, so a retry served
+     after a restart repeats one), hit the ``os.path.exists`` guard in
+     ``create_session``, and the *user* was told the directory exists -- the
      leftover of the request before it.
 
 No concurrency and no clock weirdness are needed. The error the user sees is about
@@ -63,7 +64,8 @@ def server(tmp_path, monkeypatch):
     """A live server whose category_tree_builder cannot be imported.
 
     ``session_timestamp`` is pinned so that two new-chat attempts collide on one
-    id -- exactly what a browser retry inside the same second does.
+    id -- what a retry landing in a different process (across a restart) still
+    does, since the monotonic counter only spans one process.
     """
     monkeypatch.setattr("runtime.context_manager.session_timestamp",
                         lambda: "261201_173713")

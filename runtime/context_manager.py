@@ -2460,8 +2460,18 @@ class ContextManager:
     def _allocate_session_id(self) -> str:
         """Return a session ID whose directory does not exist yet.
 
-        ``session_timestamp()`` has one-second resolution, so two forks created
-        in the same second would collide; a numeric suffix keeps both.
+        ``session_timestamp()`` is monotonic within a process, so two forks
+        allocated here can no longer come out with the same stamp.  A taken
+        name is still reachable across a process boundary: the counter lives in
+        each process, while the chats directory outlives every one of them --
+        another web/CLI process in the same second, or this one after the clock
+        steps back (NTP, a manual set), can hand out a stamp an earlier run
+        already used.  Adopting such a name would graft the fork onto a
+        stranger's ``conversation.json`` and then write its own turns into it,
+        so a taken candidate is stepped over with a numeric suffix.
+
+        The lookup is advisory; the caller's ``os.makedirs`` without
+        ``exist_ok`` is what refuses a directory that appeared in between.
         """
         base = session_timestamp()
         candidate = base
