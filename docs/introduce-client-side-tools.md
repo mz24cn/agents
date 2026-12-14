@@ -172,11 +172,23 @@ Setup / Tools 页面里客户端工具带紫色 `CLIENT` 徽标，表单不再�
 **`local_shell`——只在 TUI 且刻意开启时才存在。** `tui.py --local-shell`
 （可选 `--local-shell-cwd PATH`）才会把它放进 `client_tools`，默认完全不声明；
 它**故意不写进 `tools.json`**：需要注册客户端 bash 工具的场景极少，现实里基本只有
-「TUI 连远程 agentsvc、要让远端模型操作本机」这一种。功能对齐服务端 `exec_shell` 的返回形状
-（`exit_code` / `stdout` / `stderr` / `truncated`，超限另有 `omitted_lines`；失败为
-`error` / `message`），POSIX 用 `bash --norc --noprofile -c`、Windows 用
-`powershell.exe -NoProfile -NonInteractive -Command`。刻意简化：无后台模式、
-无 workspace git 快照、无 abort 钩子——交回一轮不是做这些的地方。
+「TUI 连远程 agentsvc、要让远端模型操作本机」这一种。
+
+它**不自己实现一套 shell 执行**：命令直接交给服务端的 `exec_shell`
+（`runtime/builtin_tools_coding.py`），TUI 只负责把请求上下文里的 `workspace`
+指到本机目录。于是 spawn、行数/列数截断（`EXEC_OUTPUT_LINE_LIMIT` /
+`EXEC_OUTPUT_COLUMN_LIMIT`）、超时与杀进程、`TERM=dumb`、返回形状
+（`exit_code` / `stdout` / `stderr` / `truncated`，超限另有 `omitted_lines`；
+失败为 `error` / `message`）都由那一个执行器决定，两侧不会各写一份再漂移；
+模型也因此拿到服务端同款 `changed_files` 报告。代价同服务端：在 git 工作区里
+每次调用来两次 `git status`，`EXEC_REPORT_CHANGES=0` 可关。
+差别只有一处：命令交给系统 shell（`shell=True`，Linux/macOS 是 `/bin/sh`、
+Windows 是 `cmd.exe`），不再是旧本机实现偏好的 `bash --norc --noprofile -c`。
+
+这个懒导入现在才划得来：工具执行侧已经不再牵着推理侧走，
+`import runtime.builtin_tools_coding` 只闭合 5 个模块，里面没有模型、provider、
+会话或 agent 代码（`tests/repo/test_execution_closure.py`）。工具的
+**定义**仍然在 TUI 里留一份副本——声明「我能跑什么」不该以导入服务端为前提。
 
 界面上也给了它们位置，分组规则集中在 `web/src/lib/tool-groups.js` 一处：工具页按类型分组并给每组一个类型徽标（`CLIENT` / `FUNCTION` / `SKILL` / `MCP`，客户端工具排最前），聊天页的工具选择器用同一套分组与命名——此前它不认识 `client_side`，那一组只显示成裸的 `client_side`。在聊天页勾上内置的 `AskUser`（走的是 `tool_ids`，不是请求里的 `client_tools`）同样会被交回浏览器，由页面弹窗接住。
 

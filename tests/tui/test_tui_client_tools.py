@@ -205,17 +205,24 @@ def test_local_shell_works_in_the_terminals_own_directory():
     assert here["stdout"].strip() == os.getcwd()
 
 
-def test_local_shell_is_the_right_shell_per_platform(monkeypatch):
-    assert ct.windows_are_posix_shells() is True
-    monkeypatch.setattr(ct.os, "name", "nt")
-    argv = ct.shell_argv("Get-Process")
-    assert argv[0].lower().startswith("powershell")
-    assert "-NoProfile" in argv and "-NonInteractive" in argv
-    assert argv[-1] == "Get-Process"
+def test_local_shell_runs_with_the_services_own_executor():
+    """There is no second shell runner: ``local_shell`` *is* ``exec_shell``.
 
-    monkeypatch.setattr(ct.os, "name", "posix")
-    monkeypatch.setattr(ct.shutil, "which", lambda name: None)
-    assert ct.shell_argv("ls -l") == ["/bin/sh", "-c", "ls -l"]
+    The terminal's job is to point the executor at its own machine and directory
+    (``--local-shell-cwd``); the spawn, the shell choice, the output caps, the
+    timeout and the result shape all stay with the service's tool, so they cannot
+    drift from it.
+    """
+    from runtime.builtin_tools_coding import _exec_shell
+
+    assert ct._shell_executor() is _exec_shell
+
+    # Consequence worth pinning: like the service's tool, the command goes to the
+    # system shell rather than to a bash the old local runner used to prefer.
+    probe = "echo $0; echo [${BASH_VERSION}]"
+    here = json.loads(ct.run_local_shell({"command": probe}, workspace="/tmp"))
+    there = json.loads(_exec_shell(probe))
+    assert here["stdout"] == there["stdout"]
 
 
 def test_local_shell_kills_a_command_that_overstays_its_timeout():
@@ -223,14 +230,16 @@ def test_local_shell_kills_a_command_that_overstays_its_timeout():
     out = json.loads(ct.run_local_shell({"command": "sleep 30"}, default_timeout=1))
     elapsed = time.monotonic() - started
     assert out["error"] == "Timeout"
-    assert out["timed_out"] is True
+    assert out["exit_code"] is None
     assert elapsed < 10, f"timeout was not enforced: {elapsed:.1f}s"
 
 
-def test_local_shell_caps_what_it_sends_back():
+def test_local_shell_caps_what_it_sends_back(monkeypatch):
+    """The caps are the executor's own, configured the way the service configures them."""
+    monkeypatch.setenv("EXEC_OUTPUT_LINE_LIMIT", "50")
+    monkeypatch.setenv("EXEC_OUTPUT_COLUMN_LIMIT", "40")
     script = "yes xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx | head -n 400"
-    out = json.loads(ct.run_local_shell({"command": script}, line_limit=50,
-                                        column_limit=40))
+    out = json.loads(ct.run_local_shell({"command": script}))
     assert out["truncated"] is True
     assert out["omitted_lines"] == 350
     assert len(out["stdout"]) <= 50 * 40 + 60          # the marker line too

@@ -9,21 +9,28 @@ message and the loop continues.
 
 Presentation is *not* decided here: ``ask_user`` is injected by the caller
 (``tui/app.py`` owns the terminal), which keeps this module importable and
-testable on its own.  ``tui/`` deliberately has no dependency on ``runtime/``,
-so nothing here imports the agent service.
+testable on its own.
+
+Execution of ``local_shell`` is delegated, not reimplemented: the command goes to
+the agent service's own ``exec_shell`` (``runtime/builtin_tools_coding.py``),
+imported lazily so this module still imports - and AskUser still works - on a
+machine that has no service checkout.  That import is affordable because tool
+execution no longer drags inference in: ``runtime.builtin_tools_coding`` closes
+over 5 modules with no model, provider, session or agent code among them
+(``tests/repo/test_execution_closure.py``).  The tool *definitions* stay local
+copies on purpose: a terminal declares what it can run without importing the
+service.
 
 The contract is mirrored in ``runtime/client_tools.py`` (the specification and
 the ``tools.json`` registration) and ``web/src/lib/client-tools.js`` (browser);
-``tests/test_client_tool_catalogue.py`` fails if the three drift apart.
+``tests/contract/test_client_tool_catalogue.py`` fails if the three drift apart.
 """
 
 from __future__ import annotations
 
+import importlib
 import json
 import os
-import shutil
-import subprocess
-import sys
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -94,11 +101,13 @@ LOCAL_SHELL_TOOL: Dict[str, Any] = {
     "name": "local_shell",
     "description": (
         "Run a shell command on the machine this conversation is being driven from "
-        "(the user's own machine, not the agent service host): bash on Linux/macOS, "
-        "PowerShell on Windows. Returns exit_code, stdout and stderr. Available only "
-        "when the user's client offers it - use it for things that have to happen "
-        "where the user is sitting (opening a local file, checking local tooling), "
-        "never for work the agent service can do itself."
+        "(the user's own machine, not the agent service host). The client runs it "
+        "with the same executor as the agent service's own exec_shell, so the shell "
+        "is the system one and the result has the same shape: exit_code, stdout, "
+        "stderr, plus truncated / omitted_lines when the output was capped. "
+        "Available only when the user's client offers it - use it for things that "
+        "have to happen where the user is sitting (opening a local file, checking "
+        "local tooling), never for work the agent service can do itself."
     ),
     "parameters": {
         "type": "object",
@@ -106,8 +115,8 @@ LOCAL_SHELL_TOOL: Dict[str, Any] = {
             "command": {
                 "type": "string",
                 "description": (
-                    "The command line to run in the caller's shell: bash on Linux/macOS, "
-                    "PowerShell on Windows."
+                    "The command line to run in the caller's shell: /bin/sh on "
+                    "Linux/macOS, cmd.exe on Windows."
                 ),
             },
             "timeout": {
@@ -121,12 +130,9 @@ LOCAL_SHELL_TOOL: Dict[str, Any] = {
 }
 
 #: How long a handed-back ``local_shell`` call may run when the model does not
-#: say (kept well below the HTTP/read timeout of the resume request).
+#: say.  Deliberately shorter than the service's own default: the answer travels
+#: back inside an HTTP request the terminal is still waiting on.
 SHELL_DEFAULT_TIMEOUT = 120
-#: Output caps, mirroring the agent service's own shell tool so the model sees
-#: the same shape from either execution side.
-SHELL_LINE_LIMIT = 1000
-SHELL_COLUMN_LIMIT = 1000
 
 #: Answers the model may get that were not really the user's decision.
 CANCELLED_ANSWER = "(the user closed the question without choosing)"
@@ -270,101 +276,76 @@ def run_ask_user(args: Dict[str, Any], ask_user: Callable[..., Optional[str]],
 
 
 # ---------------------------------------------------------------------------
-# local_shell — bash on POSIX, PowerShell on Windows
+# local_shell — run by the agent service's own ``exec_shell``
 # ---------------------------------------------------------------------------
 
-def shell_argv(command: str) -> List[str]:
-    """Wrap *command* for the caller's own shell."""
-    if os.name == "nt":
-        return ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", command]
-    bash = shutil.which("bash")
-    if bash:
-        return [bash, "--norc", "--noprofile", "-c", command]
-    return ["/bin/sh", "-c", command]
+#: Where the executor comes from.  This used to be a second, smaller shell
+#: runner written here by hand: spawn, cap lines, cap columns, kill on timeout.
+#: Importing the service's ``exec_shell`` instead is safe now that the tool
+#: execution side no longer imports the inference side -- ``import
+#: runtime.builtin_tools_coding`` is 5 modules / ~6,500 lines, with no model,
+#: provider, session or agent module among them
+#: (tests/repo/test_execution_closure.py).
+EXECUTOR_MODULE = "runtime.builtin_tools_coding"
 
 
-def _cap_lines(text: str, line_limit: int, column_limit: int) -> Tuple[str, int]:
-    """Cap both line count and line width; return ``(text, dropped_lines)``."""
-    if not text:
-        return text, 0
-    lines = text.splitlines(keepends=True)
-
-    def cap(line: str) -> str:
-        if len(line) <= column_limit:
-            return line
-        keep = line[: max(0, column_limit - 3)]
-        return keep + ("...\n" if line.endswith("\n") else "...")
-
-    lines = [cap(line) for line in lines]
-    if len(lines) <= line_limit:
-        return "".join(lines), 0
-    dropped = len(lines) - line_limit
-    return "".join(lines[:line_limit]) + f"\n[...output truncated: {dropped} lines omitted...]", dropped
+def _shell_executor():
+    """The service's ``exec_shell`` callable, or ``None`` if it is not importable."""
+    try:
+        module = importlib.import_module(EXECUTOR_MODULE)
+    except ImportError:
+        return None
+    return getattr(module, "_exec_shell", None)
 
 
 def run_local_shell(args: Dict[str, Any], workspace: Optional[str] = None,
-                    default_timeout: int = SHELL_DEFAULT_TIMEOUT,
-                    line_limit: int = SHELL_LINE_LIMIT,
-                    column_limit: int = SHELL_COLUMN_LIMIT) -> str:
-    """Run the command on *this* machine and answer in the agent service's shape.
+                    default_timeout: int = SHELL_DEFAULT_TIMEOUT) -> str:
+    """Run the command here, with the tool the agent service itself would have used.
 
-    Same shape as the service's own ``exec_shell`` - ``exit_code`` / ``stdout``
-    / ``stderr`` / ``truncated`` (plus ``omitted_lines``), or ``error`` /
-    ``message`` - so a model that knows that tool needs no new instructions.
-    Simplified on purpose: no background mode, no workspace git snapshots, no
-    abort plumbing; a hand-back round trip is not the place for those.
+    ``exec_shell`` finds its working directory through the request context, so
+    pointing that at *workspace* is all it takes to make the service's executor
+    run on the caller's machine, in the terminal's directory.  What that
+    removes from this file: the spawn, the line/column caps, the timeout and its
+    kill, ``TERM=dumb``, the shell choice, and the empty-command error -- the
+    model now gets byte-for-byte the result shape it already knows from the
+    service's own shell tool, which is the whole point of offering a local one.
+    It also gets what it gets from the service: a ``changed_files`` report when
+    the command moved something in a git working tree.
+
+    Two consequences of using the real executor rather than a hand-written one:
+
+    * the command goes to the system shell (``shell=True``: ``/bin/sh`` on
+      Linux/macOS, ``cmd.exe`` on Windows) instead of the bash/PowerShell the old
+      local runner preferred;
+    * the changed-files report costs two ``git status`` runs in a git working
+      tree, here as on the service -- ``EXEC_REPORT_CHANGES=0`` turns it off.
     """
     command = args.get("command")
     if not isinstance(command, str):
-        command = args.get("_raw")
-    if not isinstance(command, str) or not command.strip():
-        return json.dumps({"error": "EmptyCommand", "message": "Command must not be empty"},
-                          ensure_ascii=False)
+        command = args.get("_raw")          # tolerate a bare, non-JSON argument
     try:
         timeout = int(args.get("timeout") or default_timeout)
     except (TypeError, ValueError):
         timeout = default_timeout
     timeout = max(1, timeout)
 
-    cwd = workspace or os.getcwd()
-    env = os.environ.copy()
-    env["TERM"] = "dumb"
-    try:
-        proc = subprocess.Popen(
-            shell_argv(command), cwd=cwd, env=env,
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            text=True, errors="replace",
-        )
-    except OSError as exc:
-        return json.dumps({"error": "SpawnFailed", "message": str(exc)}, ensure_ascii=False)
-
-    try:
-        stdout, stderr = proc.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        try:
-            proc.communicate(timeout=5)
-        except Exception:  # noqa: BLE001 - best effort reaping
-            pass
+    executor = _shell_executor()
+    if executor is None:
         return json.dumps({
-            "error": "Timeout",
-            "message": f"Command timed out after {timeout}s",
-            "exit_code": None,
-            "timed_out": True,
+            "error": "ExecutorUnavailable",
+            "message": ("this terminal cannot import %s, so it has no shell "
+                        "executor to run the command with" % EXECUTOR_MODULE),
         }, ensure_ascii=False)
 
-    stdout, dropped_out = _cap_lines(stdout or "", line_limit, column_limit)
-    stderr, dropped_err = _cap_lines(stderr or "", line_limit, column_limit)
-    dropped = dropped_out + dropped_err
-    response: Dict[str, Any] = {
-        "exit_code": proc.returncode,
-        "stdout": stdout,
-        "stderr": stderr,
-        "truncated": dropped > 0,
-    }
-    if dropped:
-        response["omitted_lines"] = dropped
-    return json.dumps(response, ensure_ascii=False)
+    from runtime.common import restore_request_context, set_request_context, snapshot_request_context
+
+    saved = snapshot_request_context()
+    where = workspace or os.getcwd()
+    set_request_context(workspace=where, workspace_root=where)
+    try:
+        return executor(command, timeout=timeout)
+    finally:
+        restore_request_context(saved)
 
 
 # ---------------------------------------------------------------------------
@@ -459,7 +440,3 @@ def elapsed(deadline: Optional[float], clock: Callable[[], float] = time.monoton
     if deadline is None:
         return float("inf")
     return max(0.0, deadline - clock())
-
-
-def windows_are_posix_shells() -> bool:  # pragma: no cover - platform trivia
-    return sys.platform != "win32"

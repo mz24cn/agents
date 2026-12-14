@@ -129,8 +129,8 @@ LOCAL_SHELL_PARAMETERS: Dict[str, Any] = {
         "command": {
             "type": "string",
             "description": (
-                "The command line to run in the caller's shell: bash on Linux/macOS, "
-                "PowerShell on Windows."
+                "The command line to run in the caller's shell: /bin/sh on "
+                "Linux/macOS, cmd.exe on Windows."
             ),
         },
         "timeout": {
@@ -146,11 +146,13 @@ LOCAL_SHELL_CLIENT_TOOL: Dict[str, Any] = {
     "name": "local_shell",
     "description": (
         "Run a shell command on the machine this conversation is being driven from "
-        "(the user's own machine, not the agent service host): bash on Linux/macOS, "
-        "PowerShell on Windows. Returns exit_code, stdout and stderr. Available only "
-        "when the user's client offers it - use it for things that have to happen "
-        "where the user is sitting (opening a local file, checking local tooling), "
-        "never for work the agent service can do itself."
+        "(the user's own machine, not the agent service host). The client runs it "
+        "with the same executor as the agent service's own exec_shell, so the shell "
+        "is the system one and the result has the same shape: exit_code, stdout, "
+        "stderr, plus truncated / omitted_lines when the output was capped. "
+        "Available only when the user's client offers it - use it for things that "
+        "have to happen where the user is sitting (opening a local file, checking "
+        "local tooling), never for work the agent service can do itself."
     ),
     "parameters": copy.deepcopy(LOCAL_SHELL_PARAMETERS),
 }
