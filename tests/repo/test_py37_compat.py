@@ -26,9 +26,12 @@ development:
 cases but silently accepts the last three, so they are checked explicitly below
 (including the f-string rule, via the AST rather than the parser).
 
+f-strings that nest the *same* quote character (``f"{d[\"key\"]}"``, PEP 701,
+3.12) are checked below too: the outer delimiter of a ``JoinedStr`` is compared
+against the source text of each ``{expression}`` and format spec inside it.
+
 Still not checked here (no reliable static hook without a real 3.7 interpreter):
-f-strings that nest the *same* quote character (PEP 701, 3.12), and post-3.7
-*semantics* that are already legal syntax -- ``a | b`` with non-literal operands
+post-3.7 *semantics* that are already legal syntax -- ``a | b`` with non-literal operands
 (3.10 for arbitrary objects, 3.9 for dicts), ``dict |= other`` (3.9), and
 ``typing.get_type_hints()`` on a PEP 585 annotation, which evaluates at runtime
 what PEP 563 kept lazy. The stdlib members
@@ -149,7 +152,33 @@ def _post37_syntax_nodes(tree: ast.Module, source: str) -> list:
                 hits.append((part.lineno, "backslash inside an f-string expression"))
             elif part.value is not None and part.value.lineno != part.value.end_lineno:
                 hits.append((part.lineno, "f-string expression spanning several lines"))
+        # f"{d[\'key\']}" -- below 3.12 an f-string may not reuse its own quote
+        # character inside {expression} or inside the format spec.  The tokenizer
+        # ends the literal at the inner quote, so 3.7 reports it as an unterminated
+        # expression; the parser here (3.8+) accepts it happily.
+        quote = _fstring_quote(source, node)
+        if quote is None:
+            continue
+        for part in node.values:
+            if not isinstance(part, ast.FormattedValue):
+                continue
+            for sub in (part.value, part.format_spec):
+                text = ast.get_source_segment(source, sub) if sub is not None else ""
+                if text and quote in text:
+                    hits.append((part.lineno,
+                                 "f-string reuses its own %s quote inside an "
+                                 "expression (PEP 701, Python 3.12)" % quote))
     return hits
+
+
+def _fstring_quote(source: str, node: ast.JoinedStr):
+    """Return the quote character that delimits this f-string literal."""
+    segment = ast.get_source_segment(source, node) or ""
+    match = _FSTRING_PREFIX.match(segment)
+    return match.group(2) if match else None
+
+
+_FSTRING_PREFIX = re.compile(r"\A([a-zA-Z]*)([\"'])")
 
 
 @pytest.mark.parametrize("rel", list(SOURCES))
