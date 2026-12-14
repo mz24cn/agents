@@ -555,6 +555,8 @@ export default {
     apiProtocol: 'API Protocol',
     responsesApiBaseHint: 'OpenAI Responses API URL (requests are sent to /responses)',
     responsesProtocolHint: 'For models supporting /v1/responses; reasoning and function tools can be used together.',
+    geminiApiBaseHint: 'Google Generative Language API URL (requests go to /models/{model}:generateContent)',
+    geminiProtocolHint: 'Native Gemini protocol: the system prompt travels as systemInstruction and tool results as functionResponse; thought summaries and the thoughtSignature on tool calls are kept and echoed back.',
     generateParams: 'Generate Params (JSON)',
     modelIdRequired: 'Model ID is required',
     apiBaseRequired: 'API base URL is required',

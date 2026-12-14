@@ -551,6 +551,8 @@ export default {
     apiProtocol: 'API 协议',
     responsesApiBaseHint: 'OpenAI Responses API 地址（请求将发送到 /responses）',
     responsesProtocolHint: '适用于支持 /v1/responses 的模型，可同时使用推理参数与函数工具。',
+    geminiApiBaseHint: 'Google Generative Language API 地址（请求发往 /models/{模型名}:generateContent）',
+    geminiProtocolHint: 'Gemini 原生协议：系统提示词用 systemInstruction，工具结果用 functionResponse；思考摘要与工具调用上的 thoughtSignature 会被保留并回传。',
     generateParams: '生成参数 (JSON)',
     modelIdRequired: '模型 ID 不能为空',
     apiBaseRequired: 'API 地址不能为空',

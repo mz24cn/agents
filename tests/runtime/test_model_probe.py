@@ -123,6 +123,18 @@ def _get(server: RuntimeHTTPServer, path: str, headers: dict | None = None) -> t
         return exc.code, json.loads(exc.read())
 
 
+def _post(server: RuntimeHTTPServer, path: str, payload: dict) -> tuple[int, dict]:
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{server.port}{path}",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"}, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return resp.status, json.loads(resp.read())
+    except urllib.error.HTTPError as exc:
+        return exc.code, json.loads(exc.read())
+
+
 # A self-hosted GGUF inference instance (meta.* on every entry)
 _LLAMA_CPP = {
     "object": "list",
@@ -541,3 +553,80 @@ def test_probe_endpoint_does_not_touch_the_local_registry(server, mock_models) -
     status, _body = _get(server, f"/v1/models/probe?api_base={mock_models.base}/v1")
     assert status == 200
     assert _get(server, "/v1/models")[1]["models"] == []
+
+
+# ------------------------------------------------------------------
+# Google's Generative Language API (Gemini)
+# ------------------------------------------------------------------
+
+# Captured from ``GET https://generativelanguage.googleapis.com/v1beta/models``:
+# names are resource paths, the window lives in ``inputTokenLimit``, and the
+# models that cannot answer a chat turn sit in the same list.
+_GOOGLE_MODELS = {
+    "models": [
+        {
+            "name": "models/gemini-3.5-flash-lite",
+            "version": "3.5-flash-lite-07-2026",
+            "displayName": "Gemini 3.5 Flash Lite",
+            "description": "Gemini 3.5 Flash Lite",
+            "inputTokenLimit": 1048576,
+            "outputTokenLimit": 65536,
+            "supportedGenerationMethods": [
+                "generateContent", "countTokens", "createCachedContent",
+                "batchGenerateContent",
+            ],
+            "temperature": 1, "topP": 0.95, "topK": 64, "maxTemperature": 2,
+            "thinking": True,
+        },
+        {
+            "name": "models/gemini-2.5-flash-preview-tts",
+            "displayName": "Gemini 2.5 Flash Preview TTS",
+            "inputTokenLimit": 8192,
+            "outputTokenLimit": 16384,
+            "supportedGenerationMethods": ["countTokens", "generateContent"],
+        },
+        {
+            "name": "models/text-embedding-004",
+            "displayName": "Text Embedding v004",
+            "inputTokenLimit": 2048,
+            "supportedGenerationMethods": ["embedContent"],
+        },
+    ],
+}
+
+
+def test_parse_models_reads_google_token_limits() -> None:
+    rows = parse_models_payload(_GOOGLE_MODELS)
+    assert len(rows) == 1, "TTS / embedding-only entries are not addable models"
+    row = rows[0]
+    assert row["model_name"] == "gemini-3.5-flash-lite", "resource path stripped"
+    assert row["max_context"] == 1048576
+    assert row["max_context_source"] == "inputTokenLimit"
+    assert row["max_output"] == 65536
+    assert "thinking" in row["features"]
+
+
+def test_parse_models_keeps_other_services_slashed_ids() -> None:
+    """Only Google's own ``models/`` prefix is stripped — router ids are names."""
+    payload = {"data": [{"id": "meta-llama/Llama-3.1-8B-Instruct"}]}
+    assert parse_models_payload(payload)[0]["model_name"] == (
+        "meta-llama/Llama-3.1-8B-Instruct")
+
+
+def test_models_url_candidates_work_for_a_v1beta_base() -> None:
+    """``/v1beta`` is tried as-is, which is where that API actually answers."""
+    candidates = models_url_candidates(
+        "https://generativelanguage.googleapis.com/v1beta")
+    assert candidates[-1] == "https://generativelanguage.googleapis.com/v1beta/models"
+
+
+def test_models_url_candidates_climb_out_of_a_model_named_base() -> None:
+    """A pasted resource path has its list one level up — and tries it first.
+
+    Google's console prints ``models/gemini-3.5-flash-lite`` next to each model,
+    so ``…/v1beta/models/gemini-3.5-flash-lite`` is a base people really paste.
+    """
+    candidates = models_url_candidates(
+        "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite")
+    assert candidates[0] == "https://generativelanguage.googleapis.com/v1beta/models"
+    assert len(candidates) >= 2

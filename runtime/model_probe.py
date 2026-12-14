@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import json
 import urllib.error
+import urllib.parse
 import urllib.request
 
 from runtime.models import _parse_token_count
@@ -50,6 +51,7 @@ _CONTEXT_FIELDS = (
     "context_window_size",
     "n_ctx",
     "max_input_tokens",
+    "inputTokenLimit",      # Google's Generative Language API (Gemini)
     "max_seq_len",
     "max_position_embeddings",
     "model_max_length",
@@ -66,6 +68,7 @@ _OUTPUT_FIELDS = (
     "max_completion_tokens",
     "max_output",
     "max_tokens_out",
+    "outputTokenLimit",     # Google's Generative Language API (Gemini)
 )
 
 # ``capabilities`` 是能力词表，不是模态；映射成模态后才有地方展示。
@@ -115,7 +118,14 @@ def models_url_candidates(api_base: str) -> list[str]:
         return []
     if base.endswith("/v1"):
         return [f"{base}/models"]
-    return [f"{base}/v1/models", f"{base}/models"]
+    candidates = [f"{base}/v1/models", f"{base}/models"]
+    segments = base.split("/")
+    if len(segments) >= 2 and segments[-2] in ("models", "tunedModels"):
+        # 地址里已经写了模型名（Google 控制台就是印成 ``models/<name>`` 让人复制），
+        # 那么列表在上一层：``…/v1beta/models``。这一条要排在最前，另外两条对这种
+        # 地址必然 404。
+        candidates.insert(0, "/".join(segments[:-2] + ["models"]))
+    return candidates
 
 
 def _root_url(api_base: str) -> str:
@@ -124,6 +134,20 @@ def _root_url(api_base: str) -> str:
     if base.endswith("/v1"):
         base = base[:-3].rstrip("/")
     return base
+
+
+def _is_google_api_url(url: str) -> bool:
+    """Whether *url* is Google's own Generative Language endpoint.
+
+    Decides only how the key is presented: that API authenticates with
+    ``x-goog-api-key``, and an ``Authorization`` header is not what its
+    front door reads.
+    """
+    try:
+        host = (urllib.parse.urlsplit(url).hostname or "").lower()
+    except ValueError:
+        return False
+    return host.endswith("googleapis.com") or "generativelanguage" in host
 
 
 def _request_json(url: str, api_key: str, timeout: float):
@@ -139,7 +163,10 @@ def _request_json(url: str, api_key: str, timeout: float):
         "User-Agent": "Mozilla/5.0 (compatible; agents-gateway/1.0)",
     }
     if api_key:
-        headers["Authorization"] = f"Bearer {api_key}"
+        if _is_google_api_url(url):
+            headers["x-goog-api-key"] = api_key
+        else:
+            headers["Authorization"] = f"Bearer {api_key}"
     req = urllib.request.Request(url, headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -289,6 +316,11 @@ def _features(item: dict) -> list[str]:
     for feature in known + listed:
         if feature in _FEATURE_KEYS and feature not in seen:
             seen.append(feature)
+    # 顶层布尔开关也是能力声明：Google 的模型列表就只写 ``"thinking": true``，
+    # 没有任何容器字段。只认真正的 ``true``，避免把同名字典/列表当成能力。
+    for key in _FEATURE_KEYS:
+        if item.get(key) is True and key not in seen:
+            seen.append(key)
     for feature in listed:  # 未知但可能 informative 的排在后面；模态类不算能力
         if (feature not in seen and feature not in _MODALITY_CAPS
                 and len(seen) < 4):
@@ -384,9 +416,42 @@ def _item_name(item: dict) -> str:
                or item.get("model") or "")
 
 
+def _resource_tail(raw: str) -> str:
+    """``models/gemini-3.5-flash-lite`` → ``gemini-3.5-flash-lite``.
+
+    Google's Generative Language API names its models as resource paths and
+    returns exactly that from ``/v1beta/models``.  The bare id is what a model
+    config needs (the adapter rebuilds the path itself) and what reads well in
+    the picker.  Only that API's own two prefixes are stripped; ``meta-llama/…``
+    style ids from other services are left alone.
+    """
+    for prefix in ("models/", "tunedModels/"):
+        if raw.startswith(prefix) and "/" not in raw[len(prefix):]:
+            return raw[len(prefix):]
+    return raw
+
+
+def _generation_unsupported(item: dict) -> bool:
+    """True when a Google-style listing entry says it cannot generate content.
+
+    ``supportedGenerationMethods`` is authoritative there, and the same list
+    carries embedding / cached-content-only models that would otherwise sit in
+    the picker as guaranteed-broken additions.  ``-tts`` variants are dropped
+    too: they do advertise ``generateContent``, but their reply is a waveform in
+    ``inlineData``, which a chat turn has no way to show.
+    """
+    methods = item.get("supportedGenerationMethods")
+    if not isinstance(methods, list) or not methods:
+        return False
+    if not any(str(m) in ("generateContent", "batchGenerateContent") for m in methods):
+        return True
+    name = str(item.get("name") or "").lower()
+    return "-tts" in name or name.endswith("-audio")
+
+
 def _normalize_model_item(item: dict) -> dict:
     """单个模型条目 → 展示行。字段名各家不同，逐个候选试。"""
-    name = _item_name(item)
+    name = _resource_tail(_item_name(item))
     max_context, source = extract_max_context(item)
     max_output, _ = _scan_number(item, _OUTPUT_FIELDS, _CONTEXT_CONTAINERS)
     inputs, outputs = _modalities(item)
@@ -419,6 +484,7 @@ def parse_models_payload(payload) -> list[dict]:
         _normalize_model_item(item)
         for item in items
         if isinstance(item, dict) and _item_name(item)
+        and not _generation_unsupported(item)
     ]
 
 
@@ -641,10 +707,13 @@ def probe_models(api_base: str, api_key: str = "",
                 "invalid_response", f"{url} 未提供模型列表字段",
             )
             continue
-        _merge_native_tags(models, api_base, api_key, timeout)
-        _merge_instance_props(models, api_base, api_key, timeout)
-        if any(not row["max_context"] for row in models):
-            _merge_health_context(models, api_base, api_key, timeout)
+        # Google's endpoint has no /api/tags, /props or /health to learn from —
+        # its listing is already self-describing, so skip the extra round trips.
+        if not _is_google_api_url(url):
+            _merge_native_tags(models, api_base, api_key, timeout)
+            _merge_instance_props(models, api_base, api_key, timeout)
+            if any(not row["max_context"] for row in models):
+                _merge_health_context(models, api_base, api_key, timeout)
         return {"models_url": url, "count": len(models), "models": models}
 
     if last_error is not None:

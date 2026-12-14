@@ -176,7 +176,8 @@ class ModelConfig:
         api_base: Base URL of the model API (e.g. "http://localhost:11434").
         model_name: Model name as recognized by the API (e.g. "qwen3.5:9b").
         api_key: API key for authentication (empty string if not needed).
-        api_protocol: API protocol - "openai" or "ollama".
+        api_protocol: API protocol - "openai", "responses", "ollama",
+            "anthropic" or "gemini".
         generate_params: Additional generation parameters (temperature, top_p, etc.).
         labels: Tags for categorization (e.g. ["vlm"] for vision-language models).
         max_context: Maximum context window the model accepts, in tokens

@@ -53,16 +53,20 @@
       ? 'https://api.anthropic.com/v1'
       : api_protocol === 'ollama'
         ? 'http://localhost:11434'
-        : 'https://api.openai.com/v1'
+        : api_protocol === 'gemini'
+          ? 'https://generativelanguage.googleapis.com/v1beta'
+          : 'https://api.openai.com/v1'
   )
   let apiBaseHint = $derived(
     api_protocol === 'anthropic'
       ? 'Anthropic API 地址'
       : api_protocol === 'ollama'
         ? 'Ollama 本地地址'
-        : api_protocol === 'responses'
-          ? t('responsesApiBaseHint')
-          : 'OpenAI API 地址'
+        : api_protocol === 'gemini'
+          ? t('geminiApiBaseHint')
+          : api_protocol === 'responses'
+            ? t('responsesApiBaseHint')
+            : 'OpenAI API 地址'
   )
 
   function validate() {
@@ -289,7 +293,7 @@
   <div class="form-group">
     <span class="radio-label">{t('apiProtocol')}</span>
     <div class="radio-group">
-      {#each [['openai','OpenAI Chat Completions'],['responses','OpenAI Responses'],['ollama','Ollama'],['anthropic','Anthropic']] as [val, label]}
+      {#each [['openai','OpenAI Chat Completions'],['responses','OpenAI Responses'],['ollama','Ollama'],['anthropic','Anthropic'],['gemini','Google Gemini']] as [val, label]}
         <label class="radio-item">
           <input type="radio" name="api_protocol" value={val} bind:group={api_protocol} />
           {label}
@@ -298,6 +302,8 @@
     </div>
     {#if api_protocol === 'responses'}
       <span class="field-hint">{t('responsesProtocolHint')}</span>
+    {:else if api_protocol === 'gemini'}
+      <span class="field-hint">{t('geminiProtocolHint')}</span>
     {/if}
   </div>
 
