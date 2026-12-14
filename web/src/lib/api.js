@@ -136,6 +136,13 @@ async function requestWithDownloadProgress(path, onProgress) {
  * @param {string} apiBase  Upstream base URL, usually ending with "/v1"
  * @param {string} apiKey   Upstream key (optional; {{ENV}} placeholders are
  *                          resolved by the backend, like at inference time)
+ * @param {string} proxy    That endpoint's proxy (optional), same semantics as
+ *                          the model config's proxy field: empty follows the
+ *                          server process environment, "direct" forces a direct
+ *                          connection, otherwise an http/https proxy URL.  The
+ *                          check has to reach the upstream the same way a later
+ *                          chat will, or a proxy-only gateway looks like it has
+ *                          no models at all.
  * @returns {Promise<{models_url: string, count: number,
  *                    models: Array<{model_name: string, max_context: number,
  *                                    max_context_source: string,
@@ -143,8 +150,10 @@ async function requestWithDownloadProgress(path, onProgress) {
  *                                    output_modalities: string[],
  *                                    status: string, owned_by: string}>}>}
  */
-export async function probeModels(apiBase, apiKey = '') {
-  const res = await apiFetch('/v1/models/probe?api_base=' + encodeURIComponent(apiBase), {
+export async function probeModels(apiBase, apiKey = '', proxy = '') {
+  let url = '/v1/models/probe?api_base=' + encodeURIComponent(apiBase)
+  if (proxy) url += '&proxy=' + encodeURIComponent(proxy)
+  const res = await apiFetch(url, {
     method: 'GET',
     headers: {
       'Content-Type': 'application/json',
@@ -162,7 +171,7 @@ export const models = {
   create: (config)            => request('POST',   '/v1/models', config),
   update: (modelId, config)   => request('PUT',    `/v1/models/${modelId}`, config),
   delete: (modelId)           => request('DELETE', `/v1/models/${modelId}`),
-  probe:  (apiBase, apiKey)   => probeModels(apiBase, apiKey),
+  probe:  (apiBase, apiKey, proxy) => probeModels(apiBase, apiKey, proxy || ''),
 }
 
 /**

@@ -178,6 +178,14 @@ class ModelConfig:
         api_key: API key for authentication (empty string if not needed).
         api_protocol: API protocol - "openai", "responses", "ollama",
             "anthropic" or "gemini".
+        proxy: HTTP(S) proxy to dial this endpoint through (e.g.
+            "http://127.0.0.1:7890").  Empty means "follow the process
+            environment" (``HTTP_PROXY`` / ``HTTPS_PROXY``), which is what a
+            local server usually wants.  ``direct`` (also accepted: ``none``,
+            ``off``, ``no``) forces a connection that ignores those variables,
+            so a LAN endpoint stays reachable on a machine that proxies
+            everything else.  Applies to inference and to the Setup page's
+            model probe alike.
         generate_params: Additional generation parameters (temperature, top_p, etc.).
         labels: Tags for categorization (e.g. ["vlm"] for vision-language models).
         max_context: Maximum context window the model accepts, in tokens
@@ -203,6 +211,7 @@ class ModelConfig:
     model_name: str
     api_key: str = ""
     api_protocol: str = "openai"
+    proxy: str = ""
     generate_params: dict = field(default_factory=dict)
     labels: list = field(default_factory=list)
     max_context: int = 0
@@ -218,6 +227,9 @@ class ModelConfig:
     def __post_init__(self):
         self.labels = parse_labels(self.labels)
         self.max_context = _parse_token_count(self.max_context, 0)
+        # A missing or hand-edited-null proxy must not reach the transport as
+        # ``None`` -- the proxy helpers expect a string.
+        self.proxy = str(self.proxy or "").strip()
 
     def resolved_for_inference(self) -> "ModelConfig":
         """Return an inference-only copy with environment placeholders resolved.
@@ -232,6 +244,7 @@ class ModelConfig:
             api_base=_resolve_env_placeholders(self.api_base),
             model_name=_resolve_env_placeholders(self.model_name),
             api_key=_resolve_env_placeholders(self.api_key),
+            proxy=_resolve_env_placeholders(self.proxy),
         )
 
     def to_dict(self) -> dict:
@@ -242,6 +255,7 @@ class ModelConfig:
             "model_name": self.model_name,
             "api_key": self.api_key,
             "api_protocol": self.api_protocol,
+            "proxy": self.proxy,
             "generate_params": dict(self.generate_params),
             "labels": list(self.labels),
             "max_context": self.max_context,
@@ -258,6 +272,7 @@ class ModelConfig:
             model_name=data["model_name"],
             api_key=data.get("api_key", ""),
             api_protocol=data.get("api_protocol", "openai"),
+            proxy=data.get("proxy", "") or "",
             generate_params=data.get("generate_params", {}),
             labels=parse_labels(data.get("labels", [])),
             max_context=_parse_token_count(data.get("max_context", 0)),

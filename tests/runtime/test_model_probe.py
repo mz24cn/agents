@@ -630,3 +630,140 @@ def test_models_url_candidates_climb_out_of_a_model_named_base() -> None:
         "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite")
     assert candidates[0] == "https://generativelanguage.googleapis.com/v1beta/models"
     assert len(candidates) >= 2
+
+
+def test_probe_sends_the_google_key_header_and_the_proxy() -> None:
+    """A googleapis base gets ``x-goog-api-key``; the model's proxy is honoured.
+
+    Both matter for the Setup page: that API does not read ``Authorization``, and
+    a gateway reachable only through a proxy used to be reported as "no list".
+    """
+    seen = []
+
+    class _Resp:
+        status = 200
+
+        def read(self):
+            return json.dumps(_GOOGLE_MODELS).encode("utf-8")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    def fake_open(request, timeout=None, proxy=""):
+        seen.append((request.full_url, dict(request.header_items()), proxy))
+        if "v1beta/models" not in request.full_url:
+            raise urllib.error.HTTPError(request.full_url, 404, "Not Found", {}, None)
+        return _Resp()
+
+    with patch("runtime.model_probe.open_request", fake_open):
+        result = probe_models(
+            "https://generativelanguage.googleapis.com/v1beta", "SECRET",
+            proxy="http://127.0.0.1:9999")
+
+    assert result["count"] == 1
+    urls = [s[0] for s in seen]
+    assert "https://generativelanguage.googleapis.com/v1beta/models" in urls
+    hits = [s for s in seen if "v1beta/models" in s[0]]
+    assert hits, seen
+    headers = hits[0][1]
+    assert headers.get("X-goog-api-key") == "SECRET"
+    assert not any(k.lower() == "authorization" for k in headers)
+    assert all(s[2] == "http://127.0.0.1:9999" for s in seen), (
+        f"every request must use the endpoint's proxy: {seen}")
+
+
+def test_probe_still_bears_a_key_for_openai_style_bases() -> None:
+    seen = []
+
+    class _Resp:
+        status = 200
+
+        def read(self):
+            return json.dumps({"data": [{"id": "x"}]}).encode("utf-8")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    def fake_open(request, timeout=None, proxy=""):
+        seen.append(dict(request.header_items()))
+        return _Resp()
+
+    with patch("runtime.model_probe.open_request", fake_open):
+        probe_models("https://api.example.com/v1", "SECRET")
+
+    assert seen[0].get("Authorization") == "Bearer SECRET"
+
+
+def test_probe_endpoint_forwards_the_proxy_query_param(server) -> None:
+    seen = []
+
+    class _Resp:
+        status = 200
+
+        def read(self):
+            return json.dumps(_GOOGLE_MODELS).encode("utf-8")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    def fake_open(request, timeout=None, proxy=""):
+        seen.append(proxy)
+        return _Resp()
+
+    with patch("runtime.model_probe.open_request", fake_open):
+        status, body = _get(
+            server,
+            "/v1/models/probe?api_base=https%3A%2F%2Fgenerativelanguage.googleapis.com%2Fv1beta"
+            "&proxy=http%3A%2F%2F127.0.0.1%3A9999")
+
+    assert status == 200
+    assert body["count"] == 1
+    assert seen and set(seen) == {"http://127.0.0.1:9999"}
+
+
+def test_probe_endpoint_uses_a_registered_endpoints_proxy(server, tmp_path) -> None:
+    """No ``proxy`` in the query: the saved model's own proxy still applies."""
+    seen = []
+
+    class _Resp:
+        status = 200
+
+        def read(self):
+            return json.dumps(_GOOGLE_MODELS).encode("utf-8")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    def fake_open(request, timeout=None, proxy=""):
+        seen.append(proxy)
+        return _Resp()
+
+    status, _body = _post(server, "/v1/models", {
+        "model_id": "gemini-probe",
+        "api_base": "https://generativelanguage.googleapis.com/v1beta",
+        "model_name": "gemini-3.5-flash-lite",
+        "api_protocol": "gemini",
+        "proxy": "http://127.0.0.1:9999",
+    })
+    assert status == 201, _body
+
+    with patch("runtime.model_probe.open_request", fake_open):
+        status, body = _get(
+            server,
+            "/v1/models/probe?api_base=https%3A%2F%2Fgenerativelanguage.googleapis.com%2Fv1beta"
+            "&model_id=gemini-probe")
+
+    assert status == 200, body
+    assert seen and set(seen) == {"http://127.0.0.1:9999"}

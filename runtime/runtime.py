@@ -59,6 +59,7 @@ from runtime.models import (
 # ``runtime.category_tree_builder`` and friends inside functions -- stay that
 # way on purpose; see tests/test_py37_lazy_import_blast_radius.py.
 from runtime.protocols import PROTOCOL_MAP
+from runtime.proxy_transport import describe_proxy, open_request
 from runtime.registry import ModelRegistry, ToolRegistry
 
 _logger = logging.getLogger("runtime.runtime")
@@ -1680,9 +1681,14 @@ class Runtime:
             http_req = urllib.request.Request(
                 url, data=body_bytes, headers=headers, method="POST"
             )
+            # A per-endpoint proxy (ModelConfig.proxy) chooses the transport;
+            # unset keeps the process environment, i.e. plain urlopen.
+            model_proxy = getattr(inference_model_config, "proxy", "") or ""
             for attempt in range(max_retries + 1):
                 try:
-                    with urllib.request.urlopen(http_req, timeout=api_timeout) as http_resp:
+                    with open_request(
+                        http_req, timeout=api_timeout, proxy=model_proxy
+                    ) as http_resp:
                         response_data = http_resp.read()
                     break
                 except urllib.error.HTTPError as exc:
@@ -1700,8 +1706,9 @@ class Runtime:
                         _wait_model_retry(attempt + 1)
                         continue
                     _logger.error(
-                        "infer HTTP error | url=%s code=%s reason=%s body=%s",
-                        url, exc.code, exc.reason, error_body[:2000],
+                        "infer HTTP error | url=%s proxy=%s code=%s reason=%s body=%s",
+                        url, describe_proxy(model_proxy), exc.code, exc.reason,
+                        error_body[:2000],
                     )
                     # The one failure class that benches a model: the endpoint
                     # named a reason replaying the request cannot change
@@ -4208,6 +4215,9 @@ class Runtime:
             headers.setdefault("User-Agent", _DEFAULT_USER_AGENT)
             http_req = urllib.request.Request(
                 url, data=body_bytes, headers=headers, method="POST")
+            # A per-endpoint proxy (ModelConfig.proxy) chooses the transport;
+            # unset keeps the process environment, i.e. plain urlopen.
+            model_proxy = getattr(inference_model_config, "proxy", "") or ""
             http_resp = None
             connect_error = None
             connect_error_body = ""
@@ -4219,7 +4229,8 @@ class Runtime:
                 request_started_datetime = datetime.datetime.now()
                 request_started_at = request_started_datetime.isoformat(timespec="microseconds")
                 try:
-                    http_resp = urllib.request.urlopen(http_req, timeout=effective_timeout)
+                    http_resp = open_request(
+                        http_req, timeout=effective_timeout, proxy=model_proxy)
                     connect_error = None
                     break
                 except Exception as exc:
@@ -4260,8 +4271,10 @@ class Runtime:
                 if isinstance(exc, urllib.error.HTTPError):
                     error_body = connect_error_body
                     _logger.error(
-                        "infer_stream HTTP error | url=%s code=%s reason=%s body=%s",
-                        url, exc.code, exc.reason, error_body[:2000],
+                        "infer_stream HTTP error | url=%s proxy=%s code=%s "
+                        "reason=%s body=%s",
+                        url, describe_proxy(model_proxy), exc.code, exc.reason,
+                        error_body[:2000],
                     )
                     detail = f"HTTP {exc.code}: {exc.reason}"
                     # Every model-side failure says what it cost, and here the

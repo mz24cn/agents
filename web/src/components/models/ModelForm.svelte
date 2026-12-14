@@ -22,6 +22,8 @@
   let api_base = $state(_init.api_base ?? '')
   let model_name = $state(_init.model_name ?? '')
   let api_key = $state(_init.api_key ?? '')
+  // 代理地址：留空=沿用服务端进程环境，direct=强制直连，其余按 http(s):// 走代理。
+  let proxy = $state(_init.proxy ?? '')
   let showApiKey = $state(false)
   let api_protocol = $state(_init.api_protocol ?? 'openai')
   let generate_params_text = $state(
@@ -92,6 +94,7 @@
       model_name: model_name.trim(),
       api_key: api_key.trim(),
       api_protocol,
+      proxy: proxy.trim(),
       generate_params: generate_params_text.trim() ? JSON.parse(generate_params_text) : {},
       labels: parseLabels(labelsText),
       max_context: parseMaxContext(max_context_text),
@@ -124,6 +127,7 @@
           model_name: model_name.trim(),
           api_key: api_key.trim(),
           api_protocol,
+          proxy: proxy.trim(),
           generate_params: generate_params_text.trim() ? JSON.parse(generate_params_text) : {},
           max_context: parseMaxContext(max_context_text),
         },
@@ -203,7 +207,7 @@
     }
     probing = true
     try {
-      const data = await models.probe(base, api_key.trim())
+      const data = await models.probe(base, api_key.trim(), proxy.trim())
       const list = Array.isArray(data?.models) ? data.models : []
       probeUrl = data?.models_url || ''
       if (!list.length) {
@@ -256,6 +260,12 @@
     {#if errors.api_base}<span class="field-error">{errors.api_base}</span>{/if}
     {#if apiBaseHint}<span class="field-hint">{apiBaseHint}</span>{/if}
     <span class="field-hint">{t('modelEnvPlaceholderHint')}</span>
+  </div>
+
+  <div class="form-group">
+    <label for="proxy">{t('proxyAddress')}</label>
+    <input id="proxy" type="text" bind:value={proxy} placeholder={t('proxyPlaceholder')} />
+    <span class="field-hint">{t('proxyHint')}</span>
   </div>
 
   <div class="form-group">

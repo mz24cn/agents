@@ -176,6 +176,27 @@ class HandlerApiMixin:
         ]
         self._send_json_response(200, {"models": data})
 
+    def _probe_proxy_hint(self) -> str:
+        """Proxy to probe with, when the request did not carry one.
+
+        ``?model_id=`` (the endpoint being edited) resolves that registration's
+        own ``proxy``, so a model that only reaches its upstream through a proxy
+        keeps listing models after a reload without the form having to resend it.
+        An unknown id simply means "no hint".
+        """
+        model_id = str(self._get_query_param("model_id", "") or "").strip()
+        if not model_id:
+            return ""
+        runtime = self._get_runtime()
+        registry = getattr(runtime, "_model_registry", None) if runtime else None
+        if registry is None:
+            return ""
+        try:
+            config = registry.get(model_id)
+        except Exception:
+            return ""
+        return str(getattr(config, "proxy", "") or "") if config else ""
+
     def _handle_probe_models(self) -> None:
         """GET /v1/models/probe — 向上游模型端点问一次它自己的模型列表。
 
@@ -190,6 +211,9 @@ class HandlerApiMixin:
                 与推理时 ``ModelConfig.resolved_for_inference()`` 的行为一致。
             api_key (str, 可选): 上游密钥。推荐改用 ``X-Probe-Api-Key`` 请求头
                 传递——查询串可能进入访问日志。同样支持 ``{{ENV}}`` 占位符。
+            proxy (str, 可选): 该端点的代理，语义同 ``ModelConfig.proxy``
+                （空=沿用进程环境，``direct``=强制直连，否则按 URL 走代理）。
+                省略时按 ``model_id`` 取已登记端点的代理。
 
         Response 200::
 
@@ -223,11 +247,17 @@ class HandlerApiMixin:
         api_key = self.headers.get("X-Probe-Api-Key", "") or ""
         if not api_key:
             api_key = str(self._get_query_param("api_key", "") or "")
+        proxy = str(self._get_query_param("proxy", "") or "").strip()
+        if not proxy:
+            # 未显式给出时沿用已登记端点的代理：探测要走和推理一样的网络路径，
+            # 否则「只有代理才通」的上游会被报成拿不到列表。
+            proxy = self._probe_proxy_hint()
         api_base = _resolve_env_placeholders(api_base)
         api_key = _resolve_env_placeholders(api_key)
+        proxy = _resolve_env_placeholders(proxy)
 
         try:
-            result = probe_models(api_base, api_key)
+            result = probe_models(api_base, api_key, proxy=proxy)
         except ModelProbeError as exc:
             status = 400 if exc.code in ("invalid_api_base", "auth_failed") else 502
             self._send_json_response(status, {"error": exc.code, "message": str(exc)})

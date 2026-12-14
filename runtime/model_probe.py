@@ -37,6 +37,7 @@ import urllib.parse
 import urllib.request
 
 from runtime.models import _parse_token_count
+from runtime.proxy_transport import open_request
 
 DEFAULT_TIMEOUT = 10.0
 
@@ -150,12 +151,17 @@ def _is_google_api_url(url: str) -> bool:
     return host.endswith("googleapis.com") or "generativelanguage" in host
 
 
-def _request_json(url: str, api_key: str, timeout: float):
+def _request_json(url: str, api_key: str, timeout: float, proxy: str = ""):
     """GET 一个 JSON 端点。返回 payload；HTTP/网络错误抛 ModelProbeError。
 
     ``User-Agent`` 必须显式设置：有网关（实测）对默认的
     ``Python-urllib/3.x`` 直接回 403。``Accept-Encoding: identity`` 是因为
     ``urllib`` 不会自己解压 gzip/br，否则 JSON 解析会莫名失败。
+
+    *proxy* is the endpoint's ``ModelConfig.proxy``: the Setup page's model
+    check has to reach the upstream the same way inference will, or a gateway
+    that only answers through a proxy reports "no model list" instead of the
+    list.  Empty keeps the process environment, as before.
     """
     headers = {
         "Accept": "application/json",
@@ -169,7 +175,7 @@ def _request_json(url: str, api_key: str, timeout: float):
             headers["Authorization"] = f"Bearer {api_key}"
     req = urllib.request.Request(url, headers=headers)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with open_request(req, timeout=timeout, proxy=proxy) as resp:
             raw = resp.read().decode("utf-8", errors="replace")
             status = resp.status
     except urllib.error.HTTPError as exc:
@@ -504,13 +510,13 @@ def _same_model(left: str, right: str) -> bool:
 
 
 def _merge_native_tags(rows: list[dict], api_base: str, api_key: str,
-                       timeout: float) -> None:
+                       timeout: float, proxy: str = "") -> None:
     """有些服务的 ``/v1/models`` 只有 id；窗口、模态、能力都在原生 ``/api/tags``。"""
     root = _root_url(api_base)
     if not root or not rows:
         return
     try:
-        payload, _ = _request_json(f"{root}/api/tags", api_key, timeout)
+        payload, _ = _request_json(f"{root}/api/tags", api_key, timeout, proxy)
     except ModelProbeError:
         return  # 这个服务没有 /api/tags（或不可用）——保持已有结果
     tags = []
@@ -574,7 +580,7 @@ def _props_targets(rows: list[dict], alias: str) -> list[dict]:
 
 
 def _merge_instance_props(rows: list[dict], api_base: str, api_key: str,
-                          timeout: float) -> None:
+                          timeout: float, proxy: str = "") -> None:
     """本地推理服务的 ``/props`` 往往是信息量最大的地方：
 
         default_generation_settings.n_ctx   运行时窗口（列表缺时兜底）
@@ -589,7 +595,7 @@ def _merge_instance_props(rows: list[dict], api_base: str, api_key: str,
     if not root or not rows:
         return
     try:
-        payload, _ = _request_json(f"{root}/props", api_key, timeout)
+        payload, _ = _request_json(f"{root}/props", api_key, timeout, proxy)
     except ModelProbeError:
         return
     if not isinstance(payload, dict):
@@ -644,14 +650,14 @@ def _merge_instance_props(rows: list[dict], api_base: str, api_key: str,
 
 
 def _merge_health_context(rows: list[dict], api_base: str, api_key: str,
-                          timeout: float) -> None:
+                          timeout: float, proxy: str = "") -> None:
     """最后一道兜底：部分服务的 ``/health`` 里有 ``max_context``。"""
     root = _root_url(api_base)
     targets = [row for row in rows if not row["max_context"]]
     if not root or not targets:
         return
     try:
-        payload, _ = _request_json(f"{root}/health", api_key, timeout)
+        payload, _ = _request_json(f"{root}/health", api_key, timeout, proxy)
     except ModelProbeError:
         return
     if not isinstance(payload, dict):
@@ -667,7 +673,8 @@ def _merge_health_context(rows: list[dict], api_base: str, api_key: str,
 
 
 def probe_models(api_base: str, api_key: str = "",
-                 timeout: float = DEFAULT_TIMEOUT) -> dict:
+                 timeout: float = DEFAULT_TIMEOUT,
+                 proxy: str = "") -> dict:
     """探测上游模型列表，返回 ``{"models_url", "count", "models": [...]}``。
 
     列表本身往往只有 id，所以再各问一次该服务的原生端点补齐：``/api/tags``
@@ -675,6 +682,9 @@ def probe_models(api_base: str, api_key: str = "",
     以及 ``/health``（窗口兜底）。都是 best-effort：404/超时就直接跳过，不影响
     已拿到的结果。每个网络操作最多 ``timeout`` 秒（默认 10s——models.json 里
     确实有已经下线的端点）。
+
+    *proxy* 是该端点 ``ModelConfig.proxy``：探测必须走和推理相同的网络路径，否则
+    一个只有代理才通的上游会被报成「拿不到列表」。空值沿用进程环境，与从前一致。
 
     Raises:
         ModelProbeError: ``invalid_api_base`` / ``missing_api_base`` /
@@ -688,7 +698,7 @@ def probe_models(api_base: str, api_key: str = "",
     last_error: ModelProbeError | None = None
     for url in candidates:
         try:
-            payload, _ = _request_json(url, api_key, timeout)
+            payload, _ = _request_json(url, api_key, timeout, proxy)
         except ModelProbeError as exc:
             last_error = exc
             continue
@@ -710,10 +720,10 @@ def probe_models(api_base: str, api_key: str = "",
         # Google's endpoint has no /api/tags, /props or /health to learn from —
         # its listing is already self-describing, so skip the extra round trips.
         if not _is_google_api_url(url):
-            _merge_native_tags(models, api_base, api_key, timeout)
-            _merge_instance_props(models, api_base, api_key, timeout)
+            _merge_native_tags(models, api_base, api_key, timeout, proxy)
+            _merge_instance_props(models, api_base, api_key, timeout, proxy)
             if any(not row["max_context"] for row in models):
-                _merge_health_context(models, api_base, api_key, timeout)
+                _merge_health_context(models, api_base, api_key, timeout, proxy)
         return {"models_url": url, "count": len(models), "models": models}
 
     if last_error is not None:
