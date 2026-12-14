@@ -39,6 +39,22 @@ from runtime.common import (
 )
 from runtime.models import CLIENT_SIDE_TOOL_TYPE, InferenceRequest, Message, ToolConfig
 
+# Terminal state lives in ``runtime.terminal_hub`` -- the PTY registry, its
+# output buffer and its liveness helpers.  It used to be reached through nine
+# lazy ``from runtime.server(_state) import ...`` hops, which meant every tool
+# call pulled the inference-session module (and, via ``server``, the whole
+# service) into whatever process just wanted to run ``exec_cli``.
+from runtime.terminal_hub import (
+    get_or_create_terminal,
+    get_terminal_for_session,
+    read_terminal_tail,
+    take_terminal_output,
+    terminal_buffer_end,
+    terminal_liveness,
+    touch_terminal,
+    unregister_terminal_session,
+)
+
 logger = logging.getLogger("runtime.builtin_tools")
 
 def _exec_cli(
@@ -78,7 +94,6 @@ def _exec_cli(
     session_id = get_request_context("session_id")
     if session_id:
         try:
-            from runtime.server import get_or_create_terminal
             terminal_info = get_or_create_terminal(session_id)
             if terminal_info:
                 if cwd and command:
@@ -315,13 +330,11 @@ FETCH_TOOL_CONFIG = ToolConfig(
 
 def _take_terminal_output(terminal_info: dict, cursor: int) -> tuple[str, int]:
     """Chunks appended after *cursor*, plus the updated cursor."""
-    from runtime.server_state import take_terminal_output
     return take_terminal_output(terminal_info, cursor)
 
 
 def _terminal_buffer_end(terminal_info: dict) -> int:
     """Cursor just past the last chunk buffered right now."""
-    from runtime.server_state import terminal_buffer_end
     return terminal_buffer_end(terminal_info)
 
 
@@ -476,8 +489,6 @@ def cancel_running_command(session_id: str, tool_use_id: str = "") -> bool:
     Without this, a call the guard abandoned kept draining the terminal on its
     daemon thread and starved every later exec_cli call in the session.
     """
-    from runtime.server import get_terminal_for_session
-
     terminal_info = get_terminal_for_session(session_id)
     if not terminal_info:
         return False
@@ -677,7 +688,6 @@ def _read_terminal_buffer(terminal_info: dict) -> str:
     newest lines, and the buffer is no longer cleared by readers, so joining
     all of it every call would be needlessly expensive.
     """
-    from runtime.server_state import read_terminal_tail
     return read_terminal_tail(terminal_info)
 
 
@@ -877,7 +887,6 @@ def _collect_until_prompt(terminal_info: dict, cursor: int, command: str,
 
 def _retire_dead_terminal(terminal_info: dict, exit_code) -> None:
     """Drop a terminal whose shell is gone from the registry."""
-    from runtime.server_state import unregister_terminal_session
     terminal_id = str(terminal_info.get("terminal_id") or "")
     if terminal_id:
         unregister_terminal_session(terminal_id)
@@ -902,7 +911,6 @@ def _note_shell_exit(terminal_info: dict):
     afterwards, and the *next* caller must not have to rediscover that by
     spending its timeout on an empty screen.
     """
-    from runtime.server_state import terminal_liveness
     alive, exit_code = terminal_liveness(terminal_info)
     if alive:
         return None
@@ -1022,12 +1030,6 @@ def execute_command_in_terminal(
     the chunks appended after its own cursor -- concurrent calls can no longer
     interleave their screen output or consume each other's bytes.
     """
-    from runtime.server import (
-        get_or_create_terminal,
-        get_terminal_for_session,
-        terminal_liveness,
-    )
-
     terminal_info = get_terminal_for_session(session_id)
     if not terminal_info:
         return {"stdout": "", "completion": "idle",
@@ -1242,7 +1244,6 @@ def execute_command_in_terminal(
 
     result = _strip_terminal_noise(collected, command)
     terminal_info["last_collect_at"] = time.monotonic()
-    from runtime.server import touch_terminal
     touch_terminal(terminal_info)
     # Where did this call leave the terminal -- inside python3, or back at the
     # shell?  That answer decides the prompt the *next* call waits for, so

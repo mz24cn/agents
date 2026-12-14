@@ -25,6 +25,7 @@ import threading
 import pytest
 
 from runtime import builtin_tools_coding as btc
+from runtime import file_journal as fj
 from runtime.builtin_tools_coding import _FileJournalManager
 
 TS = "2026-01-01T00:00:00"
@@ -132,7 +133,7 @@ class TestWhatEachSiteStillOwns:
         assert entry["after"]["exists"] is True
         blob = os.path.join(mgr.journal_dir, entry["after"]["file"])
         assert os.path.isfile(blob)
-        assert btc._read_gzip_blob(blob, entry["after"]["sha256"]) == b"fresh"
+        assert fj._read_gzip_blob(blob, entry["after"]["sha256"]) == b"fresh"
 
     def test_record_after_always_refreshes_the_after_snapshot(self, env):
         ws, session_dir = env
@@ -147,7 +148,7 @@ class TestWhatEachSiteStillOwns:
 
         assert first != second
         blob = os.path.join(mgr.journal_dir, _entry(_manifest(mgr))["after"]["file"])
-        assert btc._read_gzip_blob(blob, second) == b"v3"
+        assert fj._read_gzip_blob(blob, second) == b"v3"
 
     def test_baseline_for_a_file_that_does_not_exist_yet(self, env):
         ws, session_dir = env
@@ -172,7 +173,8 @@ class TestFailurePaths:
         def boom(path, data):
             raise OSError("disk full")
 
-        monkeypatch.setattr(btc, "_atomic_write_json", boom)
+        # the manager writes its manifest through file_journal now
+        monkeypatch.setattr(fj, "_journal_atomic_write_json", boom)
         mgr = _mgr(ws, session_dir)
         with caplog.at_level(logging.WARNING, logger="runtime.builtin_tools"):
             out = getattr(mgr, verb)("write_file", "f.txt")
@@ -182,7 +184,11 @@ class TestFailurePaths:
         assert "disk full" in caplog.text
 
     @pytest.mark.parametrize("verb", ["ensure_baseline", "record_after"])
-    def test_a_path_outside_the_workspace_is_journal_failed(self, env, verb, tmp_path):
+    def test_a_path_outside_the_workspace_is_journal_failed(self, env, verb, tmp_path,
+                                                            monkeypatch):
+        # ``_validate_path`` 故意把 /tmp 整块放行（scratch 数据交换），而 pytest 的
+        # tmp_path 就在 /tmp 下 —— 不挪走这个例外，"越界" 根本越不出去。
+        monkeypatch.setattr(btc, "_REAL_TMP", "/__nonexistent_tmp_bypass__")
         ws, session_dir = env
         outside = tmp_path.parent / "definitely-outside.txt"
         outside.write_text("nope", encoding="utf-8")
@@ -195,6 +201,28 @@ class TestFailurePaths:
         )
         # 越界发生在加锁/读 manifest **之前**：连 manifest 都不会被建出来。
         assert not os.path.exists(mgr.manifest_path)
+
+    @pytest.mark.parametrize("verb", ["ensure_baseline", "record_after"])
+    def test_tmp_outside_the_workspace_is_journalled_by_absolute_path(
+        self, env, verb, tmp_path
+    ):
+        """The ``/tmp`` carve-out is a yes, not a no: it is journalled.
+
+        ``_validate_path`` lets anything under ``/tmp`` through regardless of the
+        workspace, and ``_journal_path_label`` keys those files by absolute path so
+        undo can find them again.  Pinned next to the case above because that one
+        has to *remove* the exemption to be a boundary case at all, which makes it
+        easy to read as "/tmp is refused too".
+        """
+        ws, session_dir = env
+        scratch = tmp_path.parent / "scratch-outside-ws.txt"
+        scratch.write_text("outside the workspace, inside /tmp", encoding="utf-8")
+        mgr = _mgr(ws, session_dir)
+        out = getattr(mgr, verb)("write_file", str(scratch))
+        assert "error" not in out, out
+        assert out["journal_id"] == mgr.journal_id
+        label = os.path.realpath(str(scratch)).replace(os.sep, "/")
+        assert label in _manifest(mgr)["files"]
 
     def test_guards_short_circuit_without_touching_the_disk(self, env, monkeypatch):
         ws, session_dir = env

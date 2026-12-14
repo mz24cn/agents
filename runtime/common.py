@@ -1298,6 +1298,16 @@ DATA_DIR: str = os.environ.get(
 # ---------------------------------------------------------------------------
 
 
+def _env_number(name: str, default, cast):
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    try:
+        return cast(str(raw).strip() or default)
+    except (TypeError, ValueError):
+        return default
+
+
 def env_int(name: str, default: int) -> int:
     """Return ``int(os.environ[name])``, or *default* when unset or invalid.
 
@@ -1306,24 +1316,12 @@ def env_int(name: str, default: int) -> int:
     never break an otherwise healthy tool call. Matches the convention of
     the timeout helpers in runtime/runtime.py (invalid -> default).
     """
-    raw = os.environ.get(name)
-    if raw is None:
-        return default
-    try:
-        return int(str(raw).strip() or default)
-    except (TypeError, ValueError):
-        return default
+    return _env_number(name, default, int)
 
 
 def env_float(name: str, default: float) -> float:
     """Return ``float(os.environ[name])``, or *default* when unset/invalid."""
-    raw = os.environ.get(name)
-    if raw is None:
-        return default
-    try:
-        return float(str(raw).strip() or default)
-    except (TypeError, ValueError):
-        return default
+    return _env_number(name, default, float)
 
 
 # ---------------------------------------------------------------------------

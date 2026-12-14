@@ -39,6 +39,11 @@ from runtime.category_tree_builder import (
     LOCAL_ENVIRONMENT_KEY, TYPE_ENVIRONMENT, TYPE_WORKSPACE,
     UNKNOWN_WORKSPACE_NAME, _normalize_workspace, load_remote_envs,
     normalize_environment, workspace_key, workspace_subtree_sids)
+from runtime.store import (
+    delete_json_object,
+    read_json_object,
+    write_json_object,
+)
 from runtime.common import estimate_llm_tokens
 from runtime.label_store import (  # 复用标签聚合的既有实现，不重写一遍
     _parse_llm_pair, aggregate_config)
@@ -81,34 +86,15 @@ def workspace_doc_path(key: str) -> str:
 
 
 def load_workspace_doc(key: str) -> dict | None:
-    try:
-        with open(workspace_doc_path(key), "r", encoding="utf-8") as fh:
-            data = json.load(fh)
-    except (OSError, json.JSONDecodeError):
-        return None
-    return data if isinstance(data, dict) else None
+    return read_json_object(workspace_doc_path(key))
 
 
 def save_workspace_doc(doc: dict) -> str:
-    path = workspace_doc_path(str(doc.get("workspace_key") or ""))
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(doc, fh, ensure_ascii=False, indent=2)
-        fh.write("\n")
-    os.replace(tmp, path)
-    return path
+    return write_json_object(workspace_doc_path(str(doc.get("workspace_key") or "")), doc)
 
 
 def delete_workspace_doc(key: str) -> bool:
-    try:
-        os.remove(workspace_doc_path(key))
-        return True
-    except FileNotFoundError:
-        return False
-    except OSError as exc:
-        logger.warning("delete_workspace_doc 失败 (key=%s): %s", key, exc)
-        return False
+    return delete_json_object(workspace_doc_path(key))
 
 
 # ---------------------------------------------------------------------------

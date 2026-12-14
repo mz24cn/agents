@@ -1649,7 +1649,7 @@ class TestTerminalAPI:
 
     def test_list_terminals_reports_liveness_usage_and_limits(self, server_with_env):
         """条目里必须带 alive / shell_pid / last_used_at，外层带回收上限。"""
-        from runtime import server_state as ss
+        from runtime import terminal_hub as ss
 
         sid = "ops-visible"
         key = f"{sid}:auto"
@@ -1679,7 +1679,7 @@ class TestTerminalAPI:
 
         if sys.platform == "win32":
             pytest.skip("unix PTY path")
-        from runtime import server_state as ss
+        from runtime import terminal_hub as ss
 
         master, slave = pty.openpty()
         proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(0.2)"],

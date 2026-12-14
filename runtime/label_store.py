@@ -27,6 +27,11 @@ from datetime import datetime
 
 from runtime import aggregate_material
 from runtime.aggregate_material import build_material, material_budget
+from runtime.store import (
+    delete_json_object,
+    read_json_object,
+    write_json_object,
+)
 from runtime.common import DATA_DIR, estimate_llm_tokens
 
 logger = logging.getLogger(__name__)
@@ -56,35 +61,16 @@ def label_doc_path(label: str) -> str:
 
 
 def load_label_doc(label: str) -> dict | None:
-    try:
-        with open(label_doc_path(label), "r", encoding="utf-8") as fh:
-            data = json.load(fh)
-    except (OSError, json.JSONDecodeError):
-        return None
-    return data if isinstance(data, dict) else None
+    return read_json_object(label_doc_path(label))
 
 
 def save_label_doc(doc: dict) -> str:
-    path = label_doc_path(str(doc.get("label") or ""))
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(doc, fh, ensure_ascii=False, indent=2)
-        fh.write("\n")
-    os.replace(tmp, path)
-    return path
+    return write_json_object(label_doc_path(str(doc.get("label") or "")), doc)
 
 
 def delete_label_doc(label: str) -> bool:
     """删除某标签的聚合文档；不存在返回 False（幂等）。"""
-    try:
-        os.remove(label_doc_path(label))
-        return True
-    except FileNotFoundError:
-        return False
-    except OSError as exc:
-        logger.warning("delete_label_doc 失败 (label=%s): %s", label, exc)
-        return False
+    return delete_json_object(label_doc_path(label))
 
 
 def rename_label_doc(old_label: str, new_label: str, session_ids=None,

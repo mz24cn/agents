@@ -19,6 +19,7 @@ from runtime.common import (
     parse_labels,
 )
 from runtime.models import ModelConfig, ToolConfig, _resolve_env_placeholders
+from runtime.store import LabelIndexMixin
 
 _logger = logging.getLogger(__name__)
 
@@ -63,7 +64,7 @@ def _use_cooldown() -> int:
     return env_int("MODEL_CLUSTER_USE_COOLDOWN", DEFAULT_CLUSTER_USE_COOLDOWN)
 
 
-class ModelRegistry:
+class ModelRegistry(LabelIndexMixin):
     """Manages model JSON configurations with CRUD operations and persistence.
 
     Stores ModelConfig instances keyed by model_id. Supports saving to and
@@ -86,27 +87,11 @@ class ModelRegistry:
 
     # -- labels index helpers --------------------------------------------------
 
-    def _index_labels(self, item_id: str, labels: list) -> None:
-        """Add an item's labels to the index."""
-        for label in labels:
-            if label not in self._labels_index:
-                self._labels_index[label] = {}
-            self._labels_index[label][item_id] = None
-
-    def _unindex_labels(self, item_id: str, labels: list) -> None:
-        """Remove an item's labels from the index."""
-        for label in labels:
-            ids = self._labels_index.get(label)
-            if ids is not None:
-                ids.pop(item_id, None)
-                if not ids:
-                    del self._labels_index[label]
-
-    def _rebuild_labels_index(self) -> None:
-        """Rebuild the entire labels index from current items."""
-        self._labels_index.clear()
+    def _labelled_items(self):
+        """Yield ``(item_id, labels)`` for every model the store holds."""
         for item_id, config in self._models.items():
-            self._index_labels(item_id, config.labels)
+            yield item_id, config.labels
+
 
     # -- CRUD ------------------------------------------------------------------
 
@@ -531,7 +516,7 @@ class ModelRegistry:
         self._rebuild_labels_index()
 
 
-class ToolRegistry:
+class ToolRegistry(LabelIndexMixin):
     """Manages tool configurations and callable instances.
 
     Stores ToolConfig instances keyed by tool_id, with optional associated
@@ -548,27 +533,11 @@ class ToolRegistry:
 
     # -- labels index helpers --------------------------------------------------
 
-    def _index_labels(self, item_id: str, labels: list) -> None:
-        """Add an item's labels to the index."""
-        for label in labels:
-            if label not in self._labels_index:
-                self._labels_index[label] = {}
-            self._labels_index[label][item_id] = None
-
-    def _unindex_labels(self, item_id: str, labels: list) -> None:
-        """Remove an item's labels from the index."""
-        for label in labels:
-            ids = self._labels_index.get(label)
-            if ids is not None:
-                ids.pop(item_id, None)
-                if not ids:
-                    del self._labels_index[label]
-
-    def _rebuild_labels_index(self) -> None:
-        """Rebuild the entire labels index from current items."""
-        self._labels_index.clear()
+    def _labelled_items(self):
+        """Yield ``(item_id, labels)`` for every tool the store holds."""
         for item_id, config in self._tools.items():
-            self._index_labels(item_id, config.labels)
+            yield item_id, config.labels
+
 
     # -- CRUD ------------------------------------------------------------------
 

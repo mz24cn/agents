@@ -42,7 +42,12 @@ from runtime import wsutil
 from runtime.auth_manager import AuthManager, COOKIE_NAME
 from runtime.remote_env_manager import SECONDARY_TOKEN_HEADER
 from runtime.runtime import Runtime
-from runtime.server_state import (
+from runtime.terminal_hub import (
+    TERMINAL_IDLE_TIMEOUT,
+    TERMINAL_MAX_SESSIONS,
+    _env_timeout,
+    _terminal_sessions,
+    _terminal_sessions_lock,
     get_or_create_terminal,
     get_terminal_for_session,
     get_terminal_session,
@@ -51,11 +56,6 @@ from runtime.server_state import (
     terminal_snapshot,
     touch_terminal,
     unregister_terminal_session,
-    _env_timeout,
-    TERMINAL_IDLE_TIMEOUT,
-    TERMINAL_MAX_SESSIONS,
-    _terminal_sessions,
-    _terminal_sessions_lock,
 )
 from runtime.terminal_env_bridge import LOCAL_ENV_ID, EnvMuxBridge
 

@@ -3,7 +3,7 @@
 import threading
 from hypothesis import given, settings
 import hypothesis.strategies as st
-from runtime.builtin_tools import _make_delegate_fn
+from runtime.builtin_tools_agent import _make_delegate_fn
 
 
 # Feature: multi-agent-collaboration, Property 4: 异常隔离——delegate 始终返回字符串

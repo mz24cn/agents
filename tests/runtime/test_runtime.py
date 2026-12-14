@@ -1539,7 +1539,7 @@ def test_function_tool_hang_returns_timeout_error(monkeypatch) -> None:
 def test_tool_exec_timeout_parsing(monkeypatch) -> None:
     """TOOL_EXEC_TIMEOUT parsing: default 200 s, invalid -> 200 s,
     empty / <= 0 -> guard disabled (None)."""
-    from runtime.runtime import _get_tool_exec_timeout
+    from runtime.exec_policy import _get_tool_exec_timeout
 
     monkeypatch.delenv("TOOL_EXEC_TIMEOUT", raising=False)
     assert _get_tool_exec_timeout() == 200.0
@@ -1559,7 +1559,7 @@ def test_tool_exec_timeout_parsing(monkeypatch) -> None:
 
 def test_effective_tool_timeout_uses_argument_units_and_label(monkeypatch) -> None:
     from runtime.models import ToolConfig
-    from runtime.runtime import _get_effective_tool_exec_timeout
+    from runtime.exec_policy import _get_effective_tool_exec_timeout
 
     monkeypatch.setenv("TOOL_EXEC_TIMEOUT", "120")
     normal = ToolConfig("t", "function", "t", "", {})
@@ -1643,7 +1643,7 @@ def test_function_tool_guard_disabled_still_runs_on_worker(monkeypatch) -> None:
     [(None, 1), (0, 1), (1, 1), (2, 1), (3, 1), (4, 2), (6, 3), (7, 3), (8, 4), (64, 4)],
 )
 def test_tool_exec_workers_cpu_default(monkeypatch, cpu_count, expected) -> None:
-    from runtime.runtime import _get_tool_exec_workers
+    from runtime.exec_policy import _get_tool_exec_workers
 
     monkeypatch.delenv("TOOL_EXEC_WORKERS", raising=False)
     monkeypatch.setattr("runtime.runtime.os.cpu_count", lambda: cpu_count)
@@ -1652,7 +1652,7 @@ def test_tool_exec_workers_cpu_default(monkeypatch, cpu_count, expected) -> None
 
 @pytest.mark.parametrize("raw", ["bad", "", " ", "0", "-2", "1.5"])
 def test_tool_exec_workers_invalid_uses_cpu_default(monkeypatch, raw) -> None:
-    from runtime.runtime import _get_tool_exec_workers
+    from runtime.exec_policy import _get_tool_exec_workers
 
     monkeypatch.setattr("runtime.runtime.os.cpu_count", lambda: 6)
     monkeypatch.setenv("TOOL_EXEC_WORKERS", raw)
@@ -1661,7 +1661,7 @@ def test_tool_exec_workers_invalid_uses_cpu_default(monkeypatch, raw) -> None:
 
 @pytest.mark.parametrize("raw, expected", [("1", 1), ("4", 4), ("8", 8), (" 2 ", 2)])
 def test_tool_exec_workers_explicit_override(monkeypatch, raw, expected) -> None:
-    from runtime.runtime import _get_tool_exec_workers
+    from runtime.exec_policy import _get_tool_exec_workers
 
     monkeypatch.setattr("runtime.runtime.os.cpu_count", lambda: 6)
     monkeypatch.setenv("TOOL_EXEC_WORKERS", raw)
@@ -1940,7 +1940,6 @@ import os
 import pytest
 
 import runtime.builtin_tools as _bt
-import runtime.server as _server
 
 
 def _set_session_context(session_id: str, workspace: str, session_dir: str) -> None:
@@ -2018,7 +2017,7 @@ def test_exec_cli_reuses_persistent_terminal_across_calls(monkeypatch, session_c
 
     import runtime.builtin_tools_misc as _bt_misc
 
-    monkeypatch.setattr(_server, "get_or_create_terminal", fake_get_or_create_terminal)
+    monkeypatch.setattr(_bt_misc, "get_or_create_terminal", fake_get_or_create_terminal)
     monkeypatch.setattr(_bt_misc, "execute_command_in_terminal", fake_execute_command)
     monkeypatch.setattr(_bt.subprocess, "run", boom_run)
 
@@ -2114,7 +2113,6 @@ def test_exec_cli_passes_prompt_pattern_through_to_terminal_path(monkeypatch, se
     pattern_miss 等状态要能被调用方看见。
     """
     import runtime.builtin_tools_misc as _bt_misc
-    import runtime.server as _server
 
     ti = _fake_terminal("root@cc:/tmp# ")
     captured: dict = {}
@@ -2132,7 +2130,7 @@ def test_exec_cli_passes_prompt_pattern_through_to_terminal_path(monkeypatch, se
                 "pattern_source": "explicit" if prompt_pattern else "auto",
                 "pattern_miss": False}
 
-    monkeypatch.setattr(_server, "get_or_create_terminal", fake_get_or_create_terminal)
+    monkeypatch.setattr(_bt_misc, "get_or_create_terminal", fake_get_or_create_terminal)
     monkeypatch.setattr(_bt_misc, "execute_command_in_terminal", fake_execute_command)
 
     assert _bt_misc._exec_cli(command="echo hi", prompt_pattern="") == "ok"
@@ -2177,7 +2175,7 @@ def test_unix_pty_single_reader_fans_out_to_browser_and_buffer(monkeypatch):
     if sys.platform == "win32":
         pytest.skip("unix PTY path")
 
-    from runtime import server_state as ss
+    from runtime import terminal_hub as ss
 
     fake_fd = 987654
     chunks = [b"hello-from-pty\r\n", b""]  # b"" -> EOF，reader 自行退出
@@ -2215,7 +2213,7 @@ def test_terminal_attach_does_not_start_second_reader(monkeypatch):
     if sys.platform == "win32":
         pytest.skip("unix PTY path")
 
-    from runtime import server_state as ss
+    from runtime import terminal_hub as ss
 
     fake_fd = 987655
     chunks = [b""]  # 常驻 reader 立即 EOF，避免遗留线程
@@ -2276,7 +2274,7 @@ def _open_real_terminal(session_id: str) -> dict:
 
     if _sys.platform == "win32":
         pytest.skip("unix PTY path")
-    from runtime import server_state as ss
+    from runtime import terminal_hub as ss
 
     info = ss.get_or_create_terminal(session_id, cols=100, rows=30)
     assert info is not None, "无法创建持久终端"
@@ -2284,7 +2282,7 @@ def _open_real_terminal(session_id: str) -> dict:
 
 
 def _close_real_terminal(session_id: str) -> None:
-    from runtime import server_state as ss
+    from runtime import terminal_hub as ss
 
     ss.unregister_terminal_session(f"{session_id}:auto")
 
@@ -2320,7 +2318,7 @@ def _cli(session_id: str, command: str, *, tool_use_id: str = "",
 def _warm_terminal(session_id: str) -> str:
     """等 shell 打印出提示符，并派生出默认 prompt_pattern。"""
     import runtime.builtin_tools_misc as m
-    from runtime import server_state as ss
+    from runtime import terminal_hub as ss
 
     _run_cli(session_id, "true", timeout=2000)
     terminal_info = ss.get_terminal_for_session(session_id)
@@ -2335,8 +2333,11 @@ def test_terminal_buffer_reads_use_cursors_and_do_not_consume(monkeypatch):
     进度读取（空 command）也不再摧毁正在收集的那条调用的输出。
     """
     import runtime.builtin_tools_misc as m
-    from runtime.server_state import (
-        append_terminal_output, take_terminal_output, terminal_buffer_end)
+    from runtime.terminal_hub import (
+    append_terminal_output,
+    take_terminal_output,
+    terminal_buffer_end,
+)
 
     ti = _fake_terminal("")
 
@@ -2373,8 +2374,11 @@ def test_terminal_buffer_trim_keeps_cursors_aligned(monkeypatch):
     改成只从头裁剪后，output_base 记录“列表第一个 chunk 的绝对序号”，
     落后于 base 的旧游标被夹到 base（只丢最旧的部分），当前游标不受影响。
     """
-    from runtime.server_state import (
-        append_terminal_output, take_terminal_output, terminal_buffer_end)
+    from runtime.terminal_hub import (
+    append_terminal_output,
+    take_terminal_output,
+    terminal_buffer_end,
+)
 
     monkeypatch.setenv("TERMINAL_BUFFER_MAX_CHUNKS", "4")
     ti = _fake_terminal("")
@@ -2455,7 +2459,7 @@ def test_exec_cli_call_on_busy_terminal_waits_its_turn():
         launch("slow", "sleep 0.6; echo SLOW-MARK")
         time.sleep(0.2)
         launch("fast", "echo FAST-MARK")
-        from runtime import server_state as ss
+        from runtime import terminal_hub as ss
         status = ss.get_terminal_for_session(sid)["command_queue"].status()
         assert status["busy"], "终端持有者未登记，队列无法串行化"
         for key in ("slow", "fast"):
@@ -2599,7 +2603,7 @@ def test_exec_cli_nested_repl_uses_its_own_prompt():
 
         # 退出嵌套程序：pattern 必须回到 shell，后续 shell 命令不受残留 pattern 影响
         _cli(sid, "exit", timeout=1500)
-        from runtime import server_state as ss
+        from runtime import terminal_hub as ss
 
         ti = ss.get_terminal_for_session(sid)
         assert ti["prompt_pattern"] == shell_pattern, (
@@ -2739,7 +2743,7 @@ def test_exec_cli_rebuilds_terminal_after_shell_exit():
         ti["last_cwd"] = "/tmp"
         _cli(sid, "exit", timeout=1500)
 
-        from runtime import server_state as ss
+        from runtime import terminal_hub as ss
 
         start = time.monotonic()
         res = _cli(sid, "echo TWO", timeout=2000)
@@ -2802,18 +2806,18 @@ def test_exec_cli_dead_terminal_reports_exit_instead_of_empty_timeout(monkeypatc
     并把死亡终端从注册表注销。
     """
     import runtime.builtin_tools_misc as m
-    import runtime.server as srv
-    from runtime import server_state as ss
 
     key = "sess-p-1:auto"
     info = _fake_terminal("root@cc:/tmp# ")
     info["terminal_id"] = key
     info["pty_eof"] = True                 # reader 读到 EOF：shell 已退出
     retired: list[str] = []
-    monkeypatch.setattr(ss, "unregister_terminal_session",
+    # The tool layer resolves terminal helpers from its own module now (they come
+    # from runtime.terminal_hub), so the fakes go there -- not on server/server_state.
+    monkeypatch.setattr(m, "unregister_terminal_session",
                         lambda tid: retired.append(tid))
-    monkeypatch.setattr(srv, "get_terminal_for_session", lambda sid: info)
-    monkeypatch.setattr(srv, "get_or_create_terminal", lambda sid, **kw: None)
+    monkeypatch.setattr(m, "get_terminal_for_session", lambda sid: info)
+    monkeypatch.setattr(m, "get_or_create_terminal", lambda sid, **kw: None)
 
     res = m.execute_command_in_terminal("sess-p-1", "echo hi", timeout=500)
     assert res["status"] == "terminal_exited", repr(res)
@@ -2831,7 +2835,7 @@ def test_prune_dead_terminals_drops_exited_shells():
 
     if sys.platform == "win32":
         pytest.skip("unix PTY path")
-    from runtime import server_state as ss
+    from runtime import terminal_hub as ss
 
     master, slave = pty.openpty()
     proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(0.2)"],
@@ -2874,7 +2878,7 @@ def test_exec_cli_extra_env_applies_once_to_the_persistent_shell():
         res = _cli(sid, "echo [$EXEC_CLI_PROBE]", timeout=2000,
                    extra_env="EXEC_CLI_PROBE='alpha beta'")
         assert "alpha beta" in res["stdout"], repr(res)
-        from runtime import server_state as ss
+        from runtime import terminal_hub as ss
 
         ti = ss.get_terminal_for_session(sid)
         assert ti["shell_env"] == {"EXEC_CLI_PROBE": "alpha beta"}, ti["shell_env"]
@@ -2910,7 +2914,7 @@ def test_env_prefix_only_types_the_difference():
 def test_terminal_registry_reclaims_idle_exec_cli_terminals(monkeypatch):
     """改动 C 验收：{session}:auto 终端从不置 disconnected_at，必须按 last_used_at
     的空闲时限回收（实测 172 次 trial 后仍有 38 个终端存活）。"""
-    from runtime import server_state as ss
+    from runtime import terminal_hub as ss
 
     sid = "idle-reclaim"
     key = f"{sid}:auto"
@@ -2937,7 +2941,7 @@ def test_terminal_registry_reclaims_idle_exec_cli_terminals(monkeypatch):
 def test_terminal_env_timeouts_are_parsed_as_int(monkeypatch):
     """改动 C 回归：os.getenv(...) 返回 str 与 float 比较会 TypeError，回收线程
     当场死掉，之后什么都不再回收。TERMINAL_SESSION_TIMEOUT=60 必须可用。"""
-    from runtime import server_state as ss
+    from runtime import terminal_hub as ss
 
     monkeypatch.delenv("TERMINAL_SESSION_TIMEOUT", raising=False)
     assert ss._env_timeout("TERMINAL_SESSION_TIMEOUT", 3600) == 3600
@@ -2975,7 +2979,7 @@ def isolated_terminal_registry():
     *those* as well, which makes an assertion about which keys were dropped
     depend on test order rather than on the behaviour under test.
     """
-    from runtime import server_state as ss
+    from runtime import terminal_hub as ss
 
     with ss._terminal_sessions_lock:
         foreign = dict(ss._terminal_sessions)
@@ -2992,7 +2996,7 @@ def test_terminal_registry_capacity_evicts_least_recently_used(
     monkeypatch, isolated_terminal_registry
 ):
     """改动 C：注册表有上限，长期跑不会单调累积；最近用过的不被淘汰。"""
-    from runtime import server_state as ss
+    from runtime import terminal_hub as ss
 
     now = time.monotonic()
     keys: list[str] = []
@@ -3039,7 +3043,7 @@ def test_terminal_capacity_holds_under_a_burst_of_new_sessions(
     否则"一次 trial 一个终端"会永久累积 PTY 与 session 状态——实测 172 次 trial
     之后仍有 38 个终端存活。宽限期只是避免淘汰正在用的终端，不能变成上限失效。
     """
-    from runtime import server_state as ss
+    from runtime import terminal_hub as ss
 
     now = time.monotonic()
     keys: list[str] = []
@@ -3100,7 +3104,7 @@ def test_exec_cli_abort_hook_targets_one_call(monkeypatch):
     import runtime.builtin_tools_misc as m
 
     ti = _fake_terminal("")
-    monkeypatch.setattr(_server, "get_terminal_for_session", lambda sid: ti)
+    monkeypatch.setattr(m, "get_terminal_for_session", lambda sid: ti)
 
     started = {"cancel": threading.Event(), "tool_use_id": "call-1",
                "started_at": 1.0, "command": "sleep 30"}
@@ -3121,19 +3125,19 @@ def test_exec_cli_abort_hook_targets_one_call(monkeypatch):
 
 def test_exec_cli_abort_hook_registered_and_takes_tool_use_id(monkeypatch):
     """exec_cli 必须注册 abort hook，并按 tool_use_id 形状被调用（只停一条调用）。"""
-    import runtime.runtime as rt
+    import runtime.exec_policy as policy
     from runtime.registry import ToolRegistry
 
-    monkeypatch.setattr(rt, "_TOOL_ABORT_HOOKS", dict(rt._TOOL_ABORT_HOOKS))
+    monkeypatch.setattr(policy, "_TOOL_ABORT_HOOKS", dict(policy._TOOL_ABORT_HOOKS))
     _bt.register_builtin_tools(ToolRegistry())
 
-    entry = rt._TOOL_ABORT_HOOKS.get("exec_cli")
+    entry = policy._TOOL_ABORT_HOOKS.get("exec_cli")
     assert entry is not None, "exec_cli 未注册 abort hook"
     hook, takes_tool_use_id = entry
     assert callable(hook)
     assert takes_tool_use_id is True, "exec_cli hook 应接收 tool_use_id"
     # 旧形状（只接 session_id）的 hook 仍然受支持
-    assert rt._TOOL_ABORT_HOOKS["exec_shell"][1] is False
+    assert policy._TOOL_ABORT_HOOKS["exec_shell"][1] is False
 
 
 def test_round_tool_timeout_invokes_abort_hook(monkeypatch, session_ctx):
@@ -3144,11 +3148,11 @@ def test_round_tool_timeout_invokes_abort_hook(monkeypatch, session_ctx):
     输出。现在两条路径语义一致：能中断就中断，不能中断才提示“可能仍在运行”。
     """
     import time
-    import runtime.runtime as rt
+    import runtime.exec_policy as policy
 
     workspace, session_dir = session_ctx
     monkeypatch.setenv("TOOL_EXEC_TIMEOUT", "0.3")
-    monkeypatch.setattr(rt, "_TOOL_ABORT_HOOKS", dict(rt._TOOL_ABORT_HOOKS))
+    monkeypatch.setattr(policy, "_TOOL_ABORT_HOOKS", dict(policy._TOOL_ABORT_HOOKS))
 
     aborted: list = []
 
@@ -3162,7 +3166,7 @@ def test_round_tool_timeout_invokes_abort_hook(monkeypatch, session_ctx):
     )
     registry = ToolRegistry()
     registry.register(config, callable_fn=lambda: time.sleep(30))
-    rt.register_tool_abort_hook("terminal_like", _hook)
+    policy.register_tool_abort_hook("terminal_like", _hook)
 
     runtime = Runtime(model_registry=ModelRegistry(), tool_registry=registry)
     messages = list(runtime._execute_tool_call_round(

@@ -14,6 +14,7 @@ import os
 from typing import Optional
 
 from runtime.common import parse_labels
+from runtime.store import LabelIndexMixin
 
 
 def validate_agent_id(agent_id: str) -> None:
@@ -24,7 +25,7 @@ def validate_agent_id(agent_id: str) -> None:
         raise ValueError("Agent ID cannot contain '-'")
 
 
-class AgentManager:
+class AgentManager(LabelIndexMixin):
     """Manages agents with CRUD operations and JSON persistence.
 
     Stores agent data in memory and persists to individual JSON files in
@@ -45,27 +46,10 @@ class AgentManager:
 
     # -- labels index helpers --------------------------------------------------
 
-    def _index_labels(self, item_id: str, labels: list) -> None:
-        """Add an item's labels to the index."""
-        for label in labels:
-            if label not in self._labels_index:
-                self._labels_index[label] = {}
-            self._labels_index[label][item_id] = None
-
-    def _unindex_labels(self, item_id: str, labels: list) -> None:
-        """Remove an item's labels from the index."""
-        for label in labels:
-            ids = self._labels_index.get(label)
-            if ids is not None:
-                ids.pop(item_id, None)
-                if not ids:
-                    del self._labels_index[label]
-
-    def _rebuild_labels_index(self) -> None:
-        """Rebuild the entire labels index from current items."""
-        self._labels_index.clear()
-        for item_id, agent in self._agents.items():
-            self._index_labels(item_id, agent.get("labels", []))
+    def _labelled_items(self):
+        """Yield ``(item_id, labels)`` for every agent the store holds."""
+        for item_id, item in self._agents.items():
+            yield item_id, item.get("labels", [])
 
     def list_all(self) -> list[dict]:
         """Return a list of all agents sorted by last_modified descending."""

@@ -34,9 +34,11 @@ from runtime.builtin_tools_coding import (  # noqa: E402
     _shift_indent_str,
     _uniform_indent_shift,
 )
-from runtime.runtime import (  # noqa: E402
-    _get_default_command_exec_timeout,
+from runtime.runtime import (
     _get_max_infer_output_chars,
+)
+from runtime.exec_policy import (
+    _get_default_command_exec_timeout,
     _get_tool_exec_timeout,
 )
 

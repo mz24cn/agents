@@ -21,7 +21,7 @@ from unittest.mock import patch
 
 import pytest
 
-from runtime import handler_base, server_state, wsutil
+from runtime import handler_base, terminal_hub, wsutil
 from runtime.registry import ModelRegistry, ToolRegistry
 from runtime.runtime import Runtime
 from runtime.server import RuntimeHTTPServer
@@ -39,7 +39,7 @@ def _runtime() -> Runtime:
 @pytest.fixture()
 def server(tmp_path):
     """RuntimeHTTPServer on a random port, with terminal state torn down after."""
-    before = set(server_state._terminal_sessions)
+    before = set(terminal_hub._terminal_sessions)
     with patch("runtime.server._MODELS_PATH", str(tmp_path / "models.json")), \
          patch("runtime.server._TOOLS_PATH", str(tmp_path / "tools.json")), \
          patch("runtime.server._PROMPT_TEMPLATES_PATH", str(tmp_path / "prompt_templates.json")), \
@@ -47,16 +47,16 @@ def server(tmp_path):
          patch("runtime.server._ENV_PATH", str(tmp_path / "env.json")), \
          patch("runtime.server._AUTH_PATH", str(tmp_path / "auth_token.json")), \
          patch("runtime.server._DATA_DIR", str(tmp_path)):
-        before = set(server_state._terminal_sessions)
+        before = set(terminal_hub._terminal_sessions)
         srv = RuntimeHTTPServer(_runtime())
         srv.start_background(host="127.0.0.1", port=0)
         try:
             yield srv
         finally:
-            for tid in list(server_state._terminal_sessions):
+            for tid in list(terminal_hub._terminal_sessions):
                 if tid not in before:
-                    server_state.unregister_terminal_session(tid)
-            server_state.reset_session_terminal_marks()
+                    terminal_hub.unregister_terminal_session(tid)
+            terminal_hub.reset_session_terminal_marks()
             srv.stop()
 
 
@@ -202,7 +202,7 @@ def test_opening_a_channel_stamps_the_session_marker(server):
     cm = server._context_manager
     sid = cm.create_session()
     cm.save_conversation(sid, [])
-    server_state.reset_session_terminal_marks()
+    terminal_hub.reset_session_terminal_marks()
 
     client = MuxClient(server.port)
     try:
@@ -212,7 +212,7 @@ def test_opening_a_channel_stamps_the_session_marker(server):
         with open(cm._conversation_path(sid), "r", encoding="utf-8") as fh:
             meta = json.load(fh)["meta"]
         assert meta["terminal"] == "enabled"
-        assert server_state.session_terminal_marked(sid) is True
+        assert terminal_hub.session_terminal_marked(sid) is True
     finally:
         client.close()
 
@@ -226,7 +226,7 @@ def test_destroying_a_terminal_clears_the_marker(server):
     cm = server._context_manager
     sid = cm.create_session()
     cm.save_conversation(sid, [])
-    server_state.reset_session_terminal_marks()
+    terminal_hub.reset_session_terminal_marks()
 
     def marker():
         with open(cm._conversation_path(sid), "r", encoding="utf-8") as fh:
@@ -237,7 +237,7 @@ def test_destroying_a_terminal_clears_the_marker(server):
     client.opened(sid)
     client.close()
     assert marker() == "enabled"
-    assert server_state.session_terminal_marked(sid) is True
+    assert terminal_hub.session_terminal_marked(sid) is True
 
     req = urllib.request.Request(
         f"http://127.0.0.1:{server.port}/v1/terminals/{sid}", method="DELETE")
@@ -245,8 +245,8 @@ def test_destroying_a_terminal_clears_the_marker(server):
         resp.read()
 
     assert marker() is None
-    assert server_state.session_terminal_marked(sid) is False
-    assert server_state.get_terminal_for_session(sid) is None
+    assert terminal_hub.session_terminal_marked(sid) is False
+    assert terminal_hub.get_terminal_for_session(sid) is None
 
 
 def test_mux_carries_two_terminals_on_one_socket(server):
@@ -281,7 +281,7 @@ def test_mux_resize_reaches_the_pty(server):
         import fcntl
         import termios
         while time.monotonic() < deadline:
-            info = server_state.get_terminal_for_session("mux-size")
+            info = terminal_hub.get_terminal_for_session("mux-size")
             if info:
                 try:
                     rows, cols, _, _ = struct.unpack(
@@ -313,7 +313,7 @@ def test_mux_close_op_detaches_one_channel_and_keeps_the_pty(server):
         )
 
         # The PTY itself survives (that is what makes reopening instant).
-        info = server_state.get_terminal_for_session("mux-keep")
+        info = terminal_hub.get_terminal_for_session("mux-keep")
         assert info is not None
         assert info.get("sock") is None
         assert info.get("send_output") is None
@@ -341,11 +341,11 @@ def test_mux_socket_loss_detaches_all_but_reopen_reuses_the_pty(server):
 
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
-        info = server_state.get_terminal_for_session("mux-reopen")
+        info = terminal_hub.get_terminal_for_session("mux-reopen")
         if info and info.get("sock") is None:
             break
         time.sleep(0.05)
-    info = server_state.get_terminal_for_session("mux-reopen")
+    info = terminal_hub.get_terminal_for_session("mux-reopen")
     assert info is not None and info.get("sock") is None
     pid = info["pid"]
     os.kill(pid, 0)  # still alive
@@ -354,7 +354,7 @@ def test_mux_socket_loss_detaches_all_but_reopen_reuses_the_pty(server):
     try:
         second.open("mux-reopen")
         second.opened("mux-reopen")
-        same = server_state.get_terminal_for_session("mux-reopen")
+        same = terminal_hub.get_terminal_for_session("mux-reopen")
         assert same is not None and same["pid"] == pid, "reopen must reuse the PTY"
         second.input("mux-reopen", "echo MARKER_AFTER_8802\n")
         second.wait_for_output("mux-reopen", "MARKER_AFTER_8802")
@@ -430,7 +430,7 @@ def test_mux_requires_authorization_when_auth_enabled(tmp_path):
     ``_AUTH_PATH`` must be redirected: this test writes a password, and the
     module-level default points at the real ``~/.agents_runtime``.
     """
-    before = set(server_state._terminal_sessions)
+    before = set(terminal_hub._terminal_sessions)
     with patch("runtime.server._MODELS_PATH", str(tmp_path / "models.json")), \
          patch("runtime.server._TOOLS_PATH", str(tmp_path / "tools.json")), \
          patch("runtime.server._PROMPT_TEMPLATES_PATH", str(tmp_path / "prompt_templates.json")), \
@@ -472,10 +472,10 @@ def test_mux_requires_authorization_when_auth_enabled(tmp_path):
             finally:
                 authed.close()
         finally:
-            for tid in list(server_state._terminal_sessions):
+            for tid in list(terminal_hub._terminal_sessions):
                 if tid not in before:
-                    server_state.unregister_terminal_session(tid)
-            server_state.reset_session_terminal_marks()
+                    terminal_hub.unregister_terminal_session(tid)
+            terminal_hub.reset_session_terminal_marks()
             srv.stop()
 
 

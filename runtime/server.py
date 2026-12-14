@@ -78,15 +78,17 @@ _CERTS_DIR = os.path.join(_DATA_DIR, "certs")
 from runtime.server_state import (
     _broadcast_session_event,
     broadcast_compression_event,
-    get_or_create_terminal,  # noqa: F401  (re-export: builtin_tools_misc imports it from here)
-    get_terminal_for_session,  # noqa: F401  (re-export: builtin_tools_misc)
-    merge_stream_messages,  # noqa: F401  (re-export: tests/test_server.py)
+    merge_stream_messages,
     seed_interrupted_status,
     set_inferring_sink,
     set_session_title_provider,
-    terminal_liveness,  # noqa: F401  (re-export: builtin_tools_misc)
-    touch_terminal,  # noqa: F401  (re-export: builtin_tools_misc)
     transition_session_stream_status,
+)
+from runtime.terminal_hub import (
+    get_or_create_terminal,
+    get_terminal_for_session,
+    terminal_liveness,
+    touch_terminal,
 )
 
 

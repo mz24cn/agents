@@ -28,7 +28,7 @@ from runtime.common import (
     set_request_context,
     env_int,
 )
-from runtime.builtin_tools_coding import _FileJournalManagerHolder
+from runtime.file_journal import _FileJournalManagerHolder
 from runtime.models import (
     CLIENT_SIDE_TOOL_TYPE,
     InferenceRequest,
@@ -47,7 +47,6 @@ from runtime.server_state import (
     finish_session_stream,
     get_infer_exit_reason,
     take_infer_interjections,
-    get_terminal_for_session,
     IncrementalConversationPersister,
     InLoopContextCompressor,
     mark_session_stream_persisted,
@@ -65,6 +64,9 @@ from runtime.server_state import (
     take_infer_boundary_action,
     try_close_infer_loop,
     transition_session_stream_status,
+)
+from runtime.terminal_hub import (
+    get_terminal_for_session,
 )
 from runtime.session_manager import clean_labels
 from runtime.system_context import (

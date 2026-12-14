@@ -178,7 +178,7 @@ class TestFileJournalManager:
             def now(cls):
                 return real_datetime(2026, 5, 11, 22, 20, 30)
 
-        with patch("runtime.builtin_tools_coding.datetime.datetime", FixedDateTime):
+        with patch("runtime.file_journal.datetime.datetime", FixedDateTime):
             key, timestamp, fallback = _journal_turn_key(None)
 
         assert key == "260511_222030"
@@ -311,7 +311,7 @@ from runtime.builtin_tools import (  # noqa: E402
     _journal_path_label,
     _validate_path,
 )
-from runtime.context_manager import undo_latest_file_journal_turn  # noqa: E402
+from runtime.file_journal import undo_latest_file_journal_turn
 
 
 # ---------------------------------------------------------------------------

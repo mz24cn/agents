@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from typing import Optional
 
 from runtime.common import parse_labels
+from runtime.store import LabelIndexMixin
 
 
 @dataclass
@@ -58,7 +59,7 @@ class PromptTemplate:
         )
 
 
-class PromptTemplateManager:
+class PromptTemplateManager(LabelIndexMixin):
     """Manages prompt templates with CRUD operations and JSON persistence.
 
     Stores PromptTemplate instances keyed by template_id. Supports saving
@@ -74,27 +75,10 @@ class PromptTemplateManager:
 
     # -- labels index helpers --------------------------------------------------
 
-    def _index_labels(self, item_id: str, labels: list) -> None:
-        """Add an item's labels to the index."""
-        for label in labels:
-            if label not in self._labels_index:
-                self._labels_index[label] = {}
-            self._labels_index[label][item_id] = None
-
-    def _unindex_labels(self, item_id: str, labels: list) -> None:
-        """Remove an item's labels from the index."""
-        for label in labels:
-            ids = self._labels_index.get(label)
-            if ids is not None:
-                ids.pop(item_id, None)
-                if not ids:
-                    del self._labels_index[label]
-
-    def _rebuild_labels_index(self) -> None:
-        """Rebuild the entire labels index from current items."""
-        self._labels_index.clear()
-        for item_id, template in self._templates.items():
-            self._index_labels(item_id, template.labels)
+    def _labelled_items(self):
+        """Yield ``(item_id, labels)`` for every prompttemplate the store holds."""
+        for item_id, item in self._templates.items():
+            yield item_id, item.labels
 
     def list_all(self) -> list[PromptTemplate]:
         """Return a list of all prompt templates.

@@ -24,8 +24,10 @@ from runtime.context_manager import ContextManager, turn_to_message_dict
 from runtime.models import Message
 from runtime.server_state import (
     build_turn_meta,
-    mark_session_terminal,
     persist_conversation,
+)
+from runtime.terminal_hub import (
+    mark_session_terminal,
     reset_session_terminal_marks,
     session_terminal_marked,
 )

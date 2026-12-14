@@ -1374,7 +1374,7 @@ class TestRemoteInferEndToEnd:
         import threading
 
         from runtime.models import ModelConfig
-        from runtime.server_state import _terminal_sessions, _terminal_sessions_lock
+        from runtime.terminal_hub import _terminal_sessions, _terminal_sessions_lock
 
         env_id = _add_env(parent, f"http://127.0.0.1:{child[0].port}/v1/setup")
         parent_runtime = parent[0]._server.runtime  # type: ignore[attr-defined]

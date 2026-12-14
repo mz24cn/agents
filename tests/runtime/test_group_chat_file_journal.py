@@ -5,7 +5,7 @@ import json
 from runtime.builtin_tools_agent import _make_delegate_fn, _make_talk_to_fn
 from runtime.builtin_tools_coding import _write_file
 from runtime.common import _thread_local, clear_request_context, get_request_context, set_request_context
-from runtime.context_manager import get_file_journals_list
+from runtime.file_journal import get_file_journals_list
 from runtime.group_chat import run_group_chat_stream_gen
 from runtime.models import InferenceRequest, Message
 from runtime.models import ToolConfig

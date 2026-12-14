@@ -22,6 +22,8 @@ from hypothesis import strategies as st
 from runtime.context_manager import (
     ContextManager,
     ConversationTurn,
+)
+from runtime.file_journal import (
     revoke_session_file_changes,
     undo_latest_file_journal_turn,
 )
@@ -546,7 +548,7 @@ def test_revoke_falls_back_to_the_session_record_for_legacy_journals(tmp_path, m
 
 def test_session_recorded_workspace_prefers_the_turn_snapshot(tmp_path):
     """A turn's own context snapshot beats the session-level (latest) value."""
-    from runtime.context_manager import session_recorded_workspace
+    from runtime.file_journal import session_recorded_workspace
 
     session_dir = str(tmp_path / "chat_data" / "session1")
     os.makedirs(session_dir)

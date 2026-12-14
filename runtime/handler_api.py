@@ -34,6 +34,8 @@ from runtime.common import get_workspace, session_timestamp
 from runtime.context_manager import (
     JournalConflictError,
     JournalWorkspaceMismatchError,
+)
+from runtime.file_journal import (
     session_recorded_workspace,
 )
 from runtime.handler_base import (
@@ -96,8 +98,10 @@ from runtime.server_state import (
     merge_channel_items,
     register_session_stream_with_snapshot,
     snapshot_session_titles,
-    unregister_terminals_for_session,
     unsubscribe_session_stream,
+)
+from runtime.terminal_hub import (
+    unregister_terminals_for_session,
 )
 
 logger = logging.getLogger("runtime.server")
@@ -3846,7 +3850,7 @@ class HandlerApiMixin:
         # 的 409 结构，供母端原样转发给前端。
         if self._get_query_param("journal_only") == "true":
             from runtime.common import get_workspace
-            from runtime.context_manager import revoke_session_file_changes
+            from runtime.file_journal import revoke_session_file_changes
             # 子端的 journal 目录里可能没有 conversation.json（历史在母端），此时
             # workspace_hint 就是母端传来的会话工作区（那正是子端自己的路径），最后
             # 才退回本端进程默认——退回进程默认正是“会话工作区 ≠ AGENTS_WORKSPACE 时
@@ -3947,7 +3951,7 @@ class HandlerApiMixin:
 
     def _handle_get_file_journals(self, session_id: str) -> None:
         """GET /v1/sessions/{session_id}/file-journals — list turn keys with file changes."""
-        from runtime.context_manager import get_file_journals_list
+        from runtime.file_journal import get_file_journals_list
 
         context_manager = self.server.context_manager  # type: ignore[attr-defined]
         session_dir = os.path.join(context_manager._chats_dir, session_id)
@@ -3960,7 +3964,7 @@ class HandlerApiMixin:
 
     def _handle_get_file_journal_diff(self, session_id: str, turn_key: str) -> None:
         """GET /v1/sessions/{session_id}/file-journals/{turn_key} — return per-file diff data."""
-        from runtime.context_manager import get_file_journal_diff
+        from runtime.file_journal import get_file_journal_diff
 
         context_manager = self.server.context_manager  # type: ignore[attr-defined]
         session_dir = os.path.join(context_manager._chats_dir, session_id)

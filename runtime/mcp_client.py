@@ -29,7 +29,7 @@ from typing import Optional
 
 from runtime.models import ToolConfig
 from runtime.common import kill_process_group
-from runtime.runtime import _get_tool_exec_timeout
+from runtime.exec_policy import _get_tool_exec_timeout
 
 # Default idle timeout in seconds before a stdio process is reaped.
 _DEFAULT_IDLE_TIMEOUT = 300

@@ -7,7 +7,12 @@ This module holds the agent-invocation built-in tools:
   - resolve_tool_ids: name -> tool_id resolution used by delegate
 
 The tool configs and factory functions are consumed by
-``register_builtin_tools`` in ``runtime.builtin_tools`` (the facade module).
+``register_agent_tools`` below -- not by the ``runtime.builtin_tools`` facade.
+These tools belong to the inference side: their callables close over the
+Runtime's agent manager, the group-chat roster and the parent session's tool
+scope, and this module imports ``server_state`` and ``group_chat``.  The tool
+layer (file/shell/terminal tools) must stay importable without them, which is
+why the facade no longer pulls this module in at import time.
 """
 
 from __future__ import annotations
@@ -19,7 +24,13 @@ import os
 import re
 
 from runtime.models import InferenceRequest, Message, ToolConfig
-from runtime.common import session_timestamp, snapshot_request_context, restore_request_context, env_int
+from runtime.common import (
+    _thread_local,
+    env_int,
+    restore_request_context,
+    session_timestamp,
+    snapshot_request_context,
+)
 from runtime.group_chat import build_agents_markdown, _GC_DEFAULT_PROMPT
 from runtime.server_state import (
     IncrementalConversationPersister,
@@ -836,6 +847,34 @@ def _make_talk_to_fn(runtime, thread_local):
         return "\n".join(ordered)
 
     return talk_to
+
+
 def _no_runtime_delegate(**kwargs) -> str:
     """当 runtime 未提供时，delegate / talk_to / read_image 工具的占位函数，向后兼容。"""
     return "Error: this tool requires a Runtime instance. Pass runtime= to register_builtin_tools()."
+
+
+def register_agent_tools(tool_registry, runtime) -> list[str]:
+    """Register ``delegate`` and ``talk_to``; return the registered tool_ids.
+
+    The inference side calls this -- today from
+    ``runtime.builtin_tools.register_builtin_tools``, which keeps being the single
+    entry point for the service and the examples.  The function itself lives here
+    because these two callables close over the Runtime's agent manager, the
+    group-chat roster and the parent session's tool scope: nothing in a process
+    that only executes tools can satisfy them, and importing this module from the
+    tool-layer facade used to drag ``server_state`` and ``group_chat`` into every
+    such process.
+
+    Without a Runtime the tools are registered with the ``_no_runtime_delegate``
+    placeholder, exactly as before.
+    """
+    if runtime is not None:
+        delegate_fn = _make_delegate_fn(runtime, _thread_local)
+        talk_to_fn = _make_talk_to_fn(runtime, _thread_local)
+    else:
+        delegate_fn = _no_runtime_delegate
+        talk_to_fn = _no_runtime_delegate
+    tool_registry.register(DELEGATE_TOOL_CONFIG, callable_fn=delegate_fn)
+    tool_registry.register(TALK_TO_TOOL_CONFIG, callable_fn=talk_to_fn)
+    return [DELEGATE_TOOL_CONFIG.tool_id, TALK_TO_TOOL_CONFIG.tool_id]
