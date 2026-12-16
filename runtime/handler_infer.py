@@ -1104,7 +1104,7 @@ class HandlerInferMixin:
             messages=assembled_messages,
             text=body.get("text"),
             stream=True,
-            max_tool_rounds=body.get("max_tool_rounds") or env_int("MAX_TOOL_ROUNDS", 200),
+            max_tool_rounds=body.get("max_tool_rounds") or env_int("MAX_TOOL_ROUNDS", 500),
             image_resolver=remote_image_resolver,
         )
 

@@ -472,7 +472,7 @@ class InferenceRequest:
     messages: Optional[list] = None
     text: Optional[str] = None
     stream: bool = False
-    max_tool_rounds: int = 100
+    max_tool_rounds: int = 500
     # Request-scoped ``image reference -> payload`` hook, never persisted.  A
     # remote session sets it so the images of the turn actually being sent are
     # pulled from the child environment at request-construction time (the

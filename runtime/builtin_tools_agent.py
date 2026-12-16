@@ -332,7 +332,7 @@ def _make_delegate_fn(runtime, thread_local):
                 tool_ids=resolved_ids,
                 tools=[scope_by_id[i] for i in resolved_ids if i in scope_by_id] or None,
                 messages=messages,
-                max_tool_rounds=env_int("MAX_TOOL_ROUNDS", 200)
+                max_tool_rounds=env_int("MAX_TOOL_ROUNDS", 500)
             )
 
             # 保存旧值，切换到子 session 上下文
@@ -696,7 +696,7 @@ def _make_talk_to_fn(runtime, thread_local):
                 tool_ids=agent_tool_ids,
                 tools=target_tool_scope if remote_proxy is not None else None,
                 messages=messages,
-                max_tool_rounds=env_int("MAX_TOOL_ROUNDS", 200)
+                max_tool_rounds=env_int("MAX_TOOL_ROUNDS", 500)
             )
 
             chunks = []
