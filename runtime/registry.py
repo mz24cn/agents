@@ -36,11 +36,14 @@ DISABLED_LABEL = "disabled"
 #: request is never refused because every candidate looked too small.
 _FIT_RATIO = 0.9
 
-#: ``MODEL_CLUSTER_COOLDOWN`` -- how long a model that answered with a failure no
-#: resend could change (``is_fatal_model_error``) is benched: it sits last in its
-#: pool's ranking.  This is the failover window: during it every label request
-#: lands on another member of the pool, and afterwards the model re-enters the
-#: ranking on its own.
+#: ``MODEL_CLUSTER_COOLDOWN`` -- how long a model is benched once a round proved
+#: its endpoint unusable: it answered with a failure no resend could change
+#: (``is_fatal_model_error``); it could not be reached at all, which one send
+#: settles (``MODEL_API_CONNECT_TIMEOUT``); or it spent the round's whole
+#: transport retry budget (``MODEL_API_MAX_RETRIES``) timing out on nothing.
+#: Benched means it sits last in its pool's ranking.  This is the failover window:
+#: during it every label request lands on another member of the pool, and
+#: afterwards the model re-enters the ranking on its own.
 DEFAULT_CLUSTER_COOLDOWN = 43200  # 12 h
 
 #: ``MODEL_CLUSTER_USE_COOLDOWN`` -- how long a model that was just picked for a
@@ -271,15 +274,25 @@ class ModelRegistry(LabelIndexMixin):
             return
         config.last_used_at = time.time()
 
-    def mark_failure(self, config: Optional[ModelConfig]) -> None:
-        """Bench a model that answered with a failure a resend cannot repair.
+    def mark_failure(self, config: Optional[ModelConfig], why: str = "") -> None:
+        """Bench a model whose endpoint proved itself unusable for a whole round.
 
-        Called at the point that recognises the failure (``is_fatal_model_error``)
-        -- the model round itself, which is where the chosen config is already in
-        scope -- rather than by whatever ends the request.  The bench lasts
-        ``MODEL_CLUSTER_COOLDOWN``, after which the model re-enters the ranking
-        on its own; repeated failures move that window without making the bench
-        heavier, so an endpoint that stays broken cannot dig itself further down.
+        Called at the point that recognises the failure -- the model round itself,
+        which is where the chosen config is already in scope -- rather than by
+        whatever ends the request.  Two kinds of evidence reach it: an answer that
+        names a reason a resend cannot change (``is_fatal_model_error``: a 401, an
+        out-of-balance 429), and a round that spent its entire transport retry
+        budget (``MODEL_API_MAX_RETRIES``) waiting out the socket timeout on
+        nothing at all, which is what an unreachable endpoint looks like from here.
+        The bench lasts ``MODEL_CLUSTER_COOLDOWN``, after which the model re-enters
+        the ranking on its own; repeated failures move that window without making
+        the bench heavier, so an endpoint that stays broken cannot dig itself
+        further down.
+
+        Args:
+            why: Short text naming the evidence, for the log line ("HTTP 429:
+                insufficient balance", "3 send(s) timed out after 180s") -- the
+                two kinds above are worth telling apart in a log grep.
         """
         if config is None:
             return
@@ -294,9 +307,10 @@ class ModelRegistry(LabelIndexMixin):
         if previous > 0 and now - previous < cooldown:
             return
         _logger.warning(
-            "cluster: model '%s' benched for %ss (non-retryable model error); "
+            "cluster: model '%s' benched for %ss (%s); "
             "label requests go to its pool siblings meanwhile",
             config.model_id, cooldown,
+            why or "a model error no resend could change",
         )
 
     def cluster_stats(self, config: ModelConfig) -> dict:

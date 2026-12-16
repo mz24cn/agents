@@ -59,7 +59,7 @@ from runtime.models import (
 # ``runtime.category_tree_builder`` and friends inside functions -- stay that
 # way on purpose; see tests/test_py37_lazy_import_blast_radius.py.
 from runtime.protocols import PROTOCOL_MAP
-from runtime.proxy_transport import describe_proxy, open_request
+from runtime.proxy_transport import DialTimeout, describe_proxy, open_request
 from runtime.registry import ModelRegistry, ToolRegistry
 
 _logger = logging.getLogger("runtime.runtime")
@@ -384,6 +384,37 @@ def _model_attempts_note(attempts: int) -> str:
     if count == 1:
         return " (1 attempt, not retried)"
     return f" ({count} attempts, {count - 1} retried after backoff)"
+
+
+def _is_dial_timeout(exc: BaseException) -> bool:
+    """Whether this failure says the connection was never made.
+
+    The one timeout that carries no ambiguity.  A send that timed out *after*
+    connecting might be a model still computing, so it takes a spent retry budget
+    (MODEL_API_MAX_RETRIES) before it counts as anything; a dial that timed out
+    means the request never left this machine -- nothing is running on the other
+    end, nothing was billed, and re-dialling a dead address only costs another
+    MODEL_API_CONNECT_TIMEOUT.  So one of these is already a verdict, and the
+    endpoint is benched and the round handed to a sibling on the first failure.
+    """
+    return isinstance(getattr(exc, "reason", exc), DialTimeout)
+
+
+def _model_timeout_note(exc: BaseException, read_timeout) -> str:
+    """Name the half of the call that ran out of time.
+
+    A single socket timeout used to cover both failures, which made the sentence
+    wrong: an endpoint whose address is dead did not "time out after 180s", it
+    was never reached, and the wait it cost was ``MODEL_API_CONNECT_TIMEOUT``
+    rather than the read budget.  The transport now says which phase expired
+    (``proxy_transport.DialTimeout``), so this can too.
+    """
+    reason = getattr(exc, "reason", exc)
+    if isinstance(reason, DialTimeout):
+        # The transport phrased this one, and knows the address and the budget it
+        # was given; inventing a second sentence here is how the two drift apart.
+        return str(reason)
+    return f"model API request timed out after {read_timeout}s"
 
 
 # ---------------------------------------------------------------------------
@@ -1342,9 +1373,11 @@ class Runtime:
         is replayable too because this loop runs a round's tool calls only after
         its stream ended normally -- the same argument the local re-roll of a
         mid-stream death already rests on, and the discard marker frame is emitted
-        for it here as well.  A round that was cut short by a timeout is the
-        exception: the endpoint may still be working, so handing it on pays for
-        the same request twice.
+        for it here as well.  A round that timed out without accepting a single
+        token belongs with them: nothing reached the caller and an endpoint that
+        never answered was never paid for.  A round that timed out *after* tokens
+        were accepted is the exception -- that request was served, and asking a
+        second endpoint pays for it twice.
 
         Which is to say the replay covers the ways a round comes back with nothing
         usable -- a refused or fatal HTTP answer, a connection that was never
@@ -1784,7 +1817,15 @@ class Runtime:
                         error_code=str(exc.code),
                     )
                 except (socket.timeout, urllib.error.URLError) as exc:
-                    if _is_retryable_model_error(exc) and attempt < max_retries:
+                    if (
+                        _is_retryable_model_error(exc)
+                        and attempt < max_retries
+                        # A failed dial is not "transient, send it again": the
+                        # budget for reaching this address has already been paid
+                        # and re-paying it changes nothing.  Fall through to the
+                        # verdict below on the first failure instead of the last.
+                        and not _is_dial_timeout(exc)
+                    ):
                         _logger.warning(
                             "infer transient connection error; retrying | url=%s "
                             "attempt=%d/%d err=%s",
@@ -1794,12 +1835,51 @@ class Runtime:
                         continue
                     reason = getattr(exc, "reason", exc)
                     if _is_timeout_error(exc):
-                        _logger.error("infer timeout | url=%s timeout=%ds", url, api_timeout)
+                        note = _model_timeout_note(exc, api_timeout)
+                        _logger.error(
+                            "infer timeout | url=%s timeout=%ss err=%s",
+                            url, api_timeout, note,
+                        )
+                        # Two different failures land here, and the transport now
+                        # tells them apart (MODEL_API_CONNECT_TIMEOUT).  A dial that
+                        # expired means the request never left this machine, so
+                        # nothing can be running on the other end and nothing was
+                        # billed -- and re-dialling a dead address buys the same
+                        # failure at the same price.  The first one is therefore the
+                        # verdict.  A connection that was made and then went silent
+                        # is not: that can be a model that is merely slow, which is
+                        # why it takes the round's whole transport budget
+                        # (MODEL_API_MAX_RETRIES) of pure silence to count as
+                        # anything.  Either way the endpoint is benched the way one
+                        # that named a reason is (MODEL_CLUSTER_COOLDOWN) -- leaving
+                        # it in rotation would pay the wait on every later request --
+                        # and the round is handed on as well, because it produced
+                        # nothing at all: nothing reached the caller, no tool ran.
+                        why = (
+                            note if _is_dial_timeout(exc)
+                            else f"{attempt + 1} send(s) without an answer ({note})"
+                        )
+                        self._model_registry.mark_failure(model_config, why=why)
+                        if self._cluster_round_failover(
+                            request, cluster_tried, cluster_failovers
+                        ):
+                            switched = self._cluster_failover_pick(
+                                request, model_config, inference_model_config,
+                                messages, cluster_round, cluster_tried, why,
+                            )
+                            if switched is not None:
+                                model_config, inference_model_config = switched
+                                cluster_tried = cluster_tried.union((model_config.model_id,))
+                                cluster_failovers += 1
+                                cluster_replay_pending = True
+                                break
                         return InferenceResult(
                             success=False,
                             messages=messages,
                             error=(
-                                f"Model API request timed out after {api_timeout}s"
+                                # The error field is a sentence, so it starts
+                                # with a capital; the note itself is a phrase.
+                                note[:1].upper() + note[1:]
                                 + _model_attempts_note(attempt + 1)
                             ),
                             error_code="TIMEOUT",
@@ -1809,9 +1889,9 @@ class Runtime:
                     # before the handshake).  That says nothing about the rest of
                     # its label's pool, and the round has produced nothing worth
                     # keeping, so a member this round has not asked gets the
-                    # chance.  A timeout is deliberately excluded: a slow endpoint
-                    # may still be working on the request, and replaying it
-                    # elsewhere pays for that request twice.
+                    # chance.  Unlike the branch above this benches nothing: a
+                    # refused port says the endpoint is down right now, not that
+                    # resending it later would fail too.
                     if self._cluster_round_failover(
                         request, cluster_tried, cluster_failovers
                     ):
@@ -4249,6 +4329,11 @@ class Runtime:
                     if (
                         _is_retryable_model_error(exc, connect_error_body)
                         and round_retry_count < max_retries
+                        # ... unless the transport says the connection was never
+                        # made: re-dialling a dead address costs another
+                        # MODEL_API_CONNECT_TIMEOUT for the same failure, so the
+                        # reporting path below benches it on the first one.
+                        and not _is_dial_timeout(exc)
                     ):
                         round_retry_count += 1
                         _logger.warning(
@@ -4409,16 +4494,56 @@ class Runtime:
                             continue
                     yield Message(role="assistant", timestamp=_now_iso(), content=f"Error: {detail}")
                 elif _is_timeout_error(exc):
-                    _logger.error("infer_stream timeout | url=%s timeout=%ss", url, effective_timeout)
+                    note = _model_timeout_note(exc, effective_timeout)
+                    _logger.error(
+                        "infer_stream timeout | url=%s timeout=%ss err=%s",
+                        url, effective_timeout, note,
+                    )
+                    # Two failures arrive here, told apart by the transport
+                    # (MODEL_API_CONNECT_TIMEOUT).  A dial that expired is judged on
+                    # the first send: the request never left this machine, so nothing
+                    # is being computed on the other end, and dialling a dead address
+                    # again costs the same wait for the same nothing.  A connection
+                    # that was made and then stayed silent arrives only with the
+                    # round's whole transport budget (MODEL_API_MAX_RETRIES) spent,
+                    # because that shape can also be a model that is merely slow.
+                    # Both bench the endpoint (MODEL_CLUSTER_COOLDOWN) -- a dead
+                    # address left in rotation costs the wait on every request -- and
+                    # both hand the round on: it accepted no token and ran no tool, so
+                    # asking a member this round has not asked duplicates nothing.
+                    why = (
+                        note if _is_dial_timeout(exc)
+                        else (
+                            f"{round_retry_count + 1} send(s) without an answer "
+                            f"({note})"
+                        )
+                    )
+                    self._model_registry.mark_failure(model_config, why=why)
+                    if self._cluster_round_failover(
+                        request, cluster_tried, cluster_failovers
+                    ):
+                        switched = self._cluster_failover_pick(
+                            request, model_config, inference_model_config,
+                            messages, cluster_round, cluster_tried, why,
+                        )
+                        if switched is not None:
+                            model_config, inference_model_config = switched
+                            cluster_tried = cluster_tried.union((model_config.model_id,))
+                            cluster_failovers += 1
+                            cluster_replay_pending = True
+                            # The new endpoint gets its own transport-retry
+                            # budget; the one that just failed spent its own.
+                            round_retry_count = 0
+                            continue
                     yield Message(
                         role="assistant",
                         timestamp=_now_iso(),
                         # The count is the useful half of this sentence: "timed
                         # out" alone cannot say whether the request was replayed
-                        # three times or never re-sent at all.
+                        # three times or never re-sent at all.  Which half of the
+                        # call ran out of time is the other useful half.
                         content=(
-                            f"Error: model API request timed out after "
-                            f"{effective_timeout}s"
+                            f"Error: {note}"
                             + _model_attempts_note(round_retry_count + 1)
                         ),
                     )
@@ -4428,9 +4553,10 @@ class Runtime:
                     # Not a timeout, so nothing is being computed on the other
                     # end of a socket that is refusing, unresolvable or gone: a
                     # member of this label's pool that the round has not asked may
-                    # answer.  Timeouts above are deliberately not handed on -- a
-                    # slow endpoint may still be working, and asking a second one
-                    # pays for the same request twice.
+                    # answer.  Unlike the timeout branch above this benches
+                    # nothing: a refused port says the endpoint is down right now,
+                    # not that a later send would fail the same way, so the next
+                    # request is allowed to try it again.
                     if self._cluster_round_failover(
                         request, cluster_tried, cluster_failovers
                     ):
@@ -4792,6 +4918,21 @@ class Runtime:
                         url, tool_round, elapsed_round, infer_timeout,
                         _timeout_diagnostics(guard_now),
                     )
+                    if round_retry_count >= max_retries:
+                        # The bound is what stopped the round, but the endpoint
+                        # behind it had already spent its whole transport budget
+                        # (MODEL_API_MAX_RETRIES) on sends that timed out, and that
+                        # says as much about the endpoint as an answer naming a
+                        # reason does -- so it is benched.  The round is not
+                        # replayed on a sibling: this bound is the operator's, and
+                        # running the round again would spend it a second time.
+                        self._model_registry.mark_failure(
+                            model_config,
+                            why=(
+                                f"{round_retry_count + 1} send(s) timed out inside "
+                                f"the {infer_timeout:.0f}s round bound"
+                            ),
+                        )
                     yield Message(
                         role="assistant",
                         timestamp=_now_iso(),
@@ -4837,6 +4978,37 @@ class Runtime:
                         "%d retry(ies) | url=%s err=%s",
                         round_retry_count, url, exc,
                     )
+                    # Every send of this round timed out before a single token was
+                    # accepted -- the shape of an endpoint that is not there rather
+                    # than one that is slow, and the same verdict the connect-phase
+                    # branch reaches for the same reason (see MODEL_CLUSTER_COOLDOWN
+                    # and MODEL_API_MAX_RETRIES).  Benched, and handed to a member
+                    # this round has not asked: no token was accepted, so nothing
+                    # this attempt produced has to be discarded and nothing was
+                    # billed for.
+                    self._model_registry.mark_failure(
+                        model_config,
+                        why=(
+                            f"{round_retry_count + 1} send(s) timed out before the "
+                            f"first token ({effective_timeout}s each)"
+                        ),
+                    )
+                    if self._cluster_round_failover(
+                        request, cluster_tried, cluster_failovers
+                    ):
+                        switched = self._cluster_failover_pick(
+                            request, model_config, inference_model_config,
+                            messages, cluster_round, cluster_tried,
+                            f"a timeout after {round_retry_count + 1} send(s) "
+                            "before the first token",
+                        )
+                        if switched is not None:
+                            model_config, inference_model_config = switched
+                            cluster_tried = cluster_tried.union((model_config.model_id,))
+                            cluster_failovers += 1
+                            cluster_replay_pending = True
+                            round_retry_count = 0
+                            continue
                     yield Message(
                         role="assistant",
                         timestamp=_now_iso(),
@@ -4853,6 +5025,20 @@ class Runtime:
                         round_retry_count, url, tool_round, exc,
                         _timeout_diagnostics(guard_now),
                     )
+                    # A timeout that got as far as accepting tokens is a different
+                    # verdict from one that never answered: the endpoint is stuck or
+                    # slow, not absent.  It is benched -- the round spent its whole
+                    # budget on a stream that never finished -- but the round itself
+                    # is not handed on, because a second endpoint means paying twice
+                    # for output this one already started producing.
+                    if _is_timeout_error(exc):
+                        self._model_registry.mark_failure(
+                            model_config,
+                            why=(
+                                f"stream stalled after the first token on "
+                                f"{round_retry_count + 1} send(s)"
+                            ),
+                        )
                     # The last way this round can still be saved.  A stream that
                     # died is re-rolled on this same endpoint above as long as
                     # retry budget is left, so reaching here means the endpoint
@@ -4860,10 +5046,8 @@ class Runtime:
                     # remaining option, and the discard marker frame makes the
                     # replay safe the way it makes the local re-roll safe (a
                     # round's tool calls run only after its stream ended
-                    # normally).  Timeouts stay excluded, as they do in the
-                    # connection phase: an endpoint that is slow may still be
-                    # working, and asking a second one pays for the request
-                    # twice.
+                    # normally).  A round that timed out after producing tokens is
+                    # the exception, and it was just benched above.
                     if (
                         not _is_timeout_error(exc)
                         and self._cluster_round_failover(

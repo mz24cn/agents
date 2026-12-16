@@ -18,9 +18,11 @@ the next request that steers away from it:
     a transient failure must not take a healthy model out of rotation;
   * and a model round that its endpoint left without an answer is replayed on a
     sibling inside the same request -- each member asked at most once per round,
-    whether the round died at its connection, came back with no output at all, or
-    had its stream cut short; a round that was simply answered is never replayed,
-    and neither is one that timed out.
+    whether the round died at its connection, came back with no output at all, had
+    its stream cut short, or timed out on every send without accepting a token; a
+    round that was simply answered is never replayed, and neither is one that
+    timed out after it started producing text (that one benches its endpoint and
+    ends there).
 """
 
 import io
@@ -34,6 +36,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from runtime.models import InferenceRequest, Message, ModelConfig
+from runtime.proxy_transport import DialTimeout
 from runtime.registry import ModelRegistry, ToolRegistry
 from runtime.runtime import Runtime
 from runtime.server import RuntimeHTTPServer
@@ -678,30 +681,253 @@ def test_a_stream_that_died_midway_is_replayed_on_a_sibling(pool_server):
     assert "The sibling finished the round." in body
 
 
-def test_a_round_that_timed_out_is_not_handed_on(pool_server):
-    """The one failure a pool deliberately does not absorb: a slow endpoint.
+def test_a_round_that_timed_out_on_every_send_is_benched_and_handed_on(
+    pool_server, monkeypatch
+):
+    """A node nobody can reach, which is the reason a pool gets a label.
 
-    Nothing says the endpoint stopped working, and asking a second one pays for
-    the same request twice.  The round fails on its own endpoint's timeout, as it
-    always did.
+    An endpoint whose link is down -- a dropped SYN, no route, a gateway that
+    accepts the socket and never answers -- looks exactly like a merely slow model
+    from here, so it used to be the one failure the pool refused to absorb: three
+    sends of silence, then the round died with its endpoint still in good standing,
+    and the next request walked into the same wall.  A whole transport retry budget
+    of pure silence is evidence, so it now benches (MODEL_CLUSTER_COOLDOWN) like an
+    answer that names a reason does, and the round -- which accepted no token, ran
+    no tool and paid for nothing -- goes to a member that has not been asked.
     """
+    monkeypatch.setenv("MODEL_API_MAX_RETRIES", "2")  # 3 sends, the shipped default
     srv = pool_server
     asked: list = []
 
-    def slow(request, **kwargs):
-        asked.append(_body_of(request)["model"])
-        raise socket.timeout("no response within the read timeout")
+    def unreachable(request, **kwargs):
+        model = _body_of(request)["model"]
+        asked.append(model)
+        if model == "pool-a":
+            raise socket.timeout("no response within the connect timeout")
+        return _make_resp(_openai_sse_text("The sibling answered."))
 
     status, body = _post_stream(srv, {
         "session_id": "new",
         "model_id": "pool",
         "messages": [{"role": "user", "content": "hello"}],
-    }, slow)
+    }, unreachable)
+
+    assert asked == ["pool-a", "pool-a", "pool-a", "pool-b"]
+    assert "The sibling answered." in body
+    assert "timed out" not in body
+    assert _registry(srv).cluster_stats(_registry(srv).get("pool-a"))["cooling"] is True
+
+
+def test_a_dead_address_is_reported_as_a_dead_address(pool_server, monkeypatch):
+    """The sentence has to name the thing the operator can go fix.
+
+    "model API request timed out after 180s" pointed at model speed for a failure
+    of the address, three times over.  With the dial budget separate
+    (MODEL_API_CONNECT_TIMEOUT) the transport knows which half of the call ran
+    out, and the round says so: unreachable, at the address, for the shorter wait.
+    """
+    srv = pool_server
+    registry = _registry(srv)
+    # Three sends were allowed per endpoint; a dead address now spends one of
+    # them, because re-dialling cannot succeed where the dial just failed.
+    monkeypatch.setenv("MODEL_API_MAX_RETRIES", "2")
+    monkeypatch.setenv("MODEL_API_RETRY_DELAY", "0")
+    dead = DialTimeout("api.dead.example", 443, 30.0)
+    dials: list = []
+
+    def unreachable(request, **kwargs):
+        dials.append(_body_of(request)["model"])
+        raise urllib.error.URLError(dead)
+
+    status, body = _post_stream(srv, {
+        "session_id": "new",
+        "model_id": "pool",
+        "messages": [{"role": "user", "content": "hello"}],
+    }, unreachable)
+
+    assert "no connection to api.dead.example:443 within 30s" in body, body
+    assert "timed out after" not in body, body
+    assert dials == ["pool-a", "pool-b"], dials
+    # Still a timeout for every other decision: retryable, and benching.
+    assert registry.cluster_stats(registry.get("pool-a"))["cooling"] is True
+
+
+def test_a_dead_address_costs_one_send_and_a_sibling_takes_the_round(
+        pool_server, monkeypatch):
+    """The whole point of separating the dial is that it needs no second try.
+
+    A read timeout is ambiguous -- the model may be thinking -- so it takes the
+    round's retry budget before it counts as anything.  A dial timeout is not
+    ambiguous: the request never left, so nothing was computed and nothing was
+    billed.  The endpoint is benched on the spot and a sibling takes the round
+    inside the same request, having been asked once.
+    """
+    srv = pool_server
+    registry = _registry(srv)
+    monkeypatch.setenv("MODEL_API_MAX_RETRIES", "2")
+    monkeypatch.setenv("MODEL_API_RETRY_DELAY", "0")
+    dead = DialTimeout("api.dead.example", 443, 30.0)
+    dials: list = []
+
+    def dead_then_alive(request, **kwargs):
+        model = _body_of(request)["model"]
+        dials.append(model)
+        if model == "pool-a":
+            raise urllib.error.URLError(dead)
+        return _make_resp(_openai_sse_text("Answered by the sibling."))
+
+    status, body = _post_stream(srv, {
+        "session_id": "new",
+        "model_id": "pool",
+        "messages": [{"role": "user", "content": "hello"}],
+    }, dead_then_alive)
+
+    assert "Answered by the sibling." in body, body
+    assert dials == ["pool-a", "pool-b"], dials
+    assert registry.cluster_stats(registry.get("pool-a"))["cooling"] is True
+    assert registry.cluster_stats(registry.get("pool-b"))["cooling"] is False
+
+
+def test_a_dead_address_named_once_still_reports_one_send(monkeypatch):
+    """No pool to move to, so the chat at least learns it was one short wait and
+    not three long ones: the attempt count is what makes the sentence actionable.
+    """
+    monkeypatch.setenv("MODEL_API_MAX_RETRIES", "2")
+    monkeypatch.setenv("MODEL_API_RETRY_DELAY", "0")
+    registry = ModelRegistry()
+    registry.register(ModelConfig(
+        model_id="solo-a",
+        api_base="http://localhost:9999",
+        model_name="solo-a",
+        api_protocol="openai",
+        labels=["solo"],
+    ))
+    runtime = Runtime(model_registry=registry, tool_registry=ToolRegistry())
+    dead = DialTimeout("api.dead.example", 443, 30.0)
+    dials: list = []
+
+    def unreachable(request, **kwargs):
+        dials.append(json.loads(request.data.decode("utf-8"))["model"])
+        raise urllib.error.URLError(dead)
+
+    with patch("urllib.request.urlopen", side_effect=unreachable):
+        result = runtime.infer(InferenceRequest(
+            model_id="solo",
+            messages=[Message(role="user", content="你好")],
+            stream=False,
+        ))
+
+    assert not result.success
+    # The error field is a sentence, so it starts with a capital.
+    assert "no connection to api.dead.example:443 within 30s" in result.error.lower()
+    assert "(1 attempt, not retried)" in result.error, result.error
+    assert dials == ["solo-a"], dials
+    assert registry.cluster_stats(registry.get("solo-a"))["cooling"] is True
+
+
+def test_infer_moves_on_the_first_failed_dial(monkeypatch):
+    """Same verdict on the non-streaming entry point, at the first send.
+
+    Titles, summaries, memories and skill steps all come through here with no
+    retry logic of their own: a dead endpoint used to cost them the full read
+    budget, replayed, before the answer came back empty.
+    """
+    monkeypatch.setenv("MODEL_API_MAX_RETRIES", "2")
+    monkeypatch.setenv("MODEL_API_RETRY_DELAY", "0")
+    monkeypatch.setenv("MODEL_CLUSTER_USE_COOLDOWN", "0")
+    monkeypatch.setenv("MODEL_CLUSTER_COOLDOWN", "3600")
+    registry = ModelRegistry()
+    for model_id in ("helper-a", "helper-b"):
+        registry.register(ModelConfig(
+            model_id=model_id,
+            api_base="http://localhost:9999",
+            model_name=model_id,
+            api_protocol="openai",
+            labels=["helper"],
+        ))
+    runtime = Runtime(model_registry=registry, tool_registry=ToolRegistry())
+    dead = DialTimeout("api.dead.example", 443, 30.0)
+    asked: list = []
+
+    def dead_then_answer(request, **kwargs):
+        model = json.loads(request.data.decode("utf-8"))["model"]
+        asked.append(model)
+        if model == "helper-a":
+            raise urllib.error.URLError(dead)
+        return _make_resp(json.dumps({
+            "choices": [{"message": {"role": "assistant", "content": "答案"}}],
+        }).encode("utf-8"))
+
+    with patch("urllib.request.urlopen", side_effect=dead_then_answer):
+        result = runtime.infer(InferenceRequest(
+            model_id="helper",
+            messages=[Message(role="user", content="材料")],
+            stream=False,
+        ))
+
+    assert result.success, result.error
+    assert asked == ["helper-a", "helper-b"], asked
+    assert registry.cluster_stats(registry.get("helper-a"))["cooling"] is True
+
+
+def test_one_timeout_leaves_the_endpoint_in_rotation(pool_server, monkeypatch):
+    """The budget is the evidence, not the timeout: a stall that is answered on
+    the next send says nothing about the endpoint, so nothing is benched and the
+    round never moves."""
+    monkeypatch.setenv("MODEL_API_MAX_RETRIES", "2")
+    srv = pool_server
+    asked: list = []
+
+    def slow_once(request, **kwargs):
+        asked.append(_body_of(request)["model"])
+        if len(asked) == 1:
+            raise socket.timeout("first send ran out of time")
+        return _make_resp(_openai_sse_text("Answered after one stall."))
+
+    status, body = _post_stream(srv, {
+        "session_id": "new",
+        "model_id": "pool",
+        "messages": [{"role": "user", "content": "hello"}],
+    }, slow_once)
+
+    assert asked == ["pool-a", "pool-a"]
+    assert "Answered after one stall." in body
+    assert _registry(srv).cluster_stats(_registry(srv).get("pool-a"))["cooling"] is False
+
+
+def test_a_stream_that_timed_out_after_answering_is_benched_but_not_replayed(
+    pool_server
+):
+    """Half an answer, then silence: bench the endpoint, keep the round on it.
+
+    The other half of the policy.  An endpoint that accepted tokens and then
+    stalled out had the request served, so replaying the round on a sibling buys
+    the same output twice -- the round ends here, on its own endpoint, with what
+    it produced kept -- but the endpoint itself is benched, because it took the
+    round's whole budget to find that out.
+    """
+    srv = pool_server
+    asked: list = []
+
+    def stalls(request, **kwargs):
+        asked.append(_body_of(request)["model"])
+        return _make_stream_that_dies(
+            _sse_without_done("Half an answer, then the endpoint stopped talking."),
+            socket.timeout("no token within the read timeout"),
+        )
+
+    status, body = _post_stream(srv, {
+        "session_id": "new",
+        "model_id": "pool",
+        "messages": [{"role": "user", "content": "hello"}],
+    }, stalls)
 
     assert asked == ["pool-a"]
-    assert "timed out" in body
-    # A timeout is not evidence about the endpoint either: it stays in rotation.
-    assert _registry(srv).cluster_stats(_registry(srv).get("pool-a"))["cooling"] is False
+    # What the endpoint did produce stays (it was paid for) and the round ends
+    # with its error -- exactly as before, and the reason a sibling is not asked.
+    assert "Half an answer" in body
+    assert "stream parse" in body
+    assert _registry(srv).cluster_stats(_registry(srv).get("pool-a"))["cooling"] is True
 
 
 def test_a_round_that_produced_no_output_at_all_moves_to_a_sibling(
@@ -859,3 +1085,48 @@ def test_an_empty_non_streaming_answer_moves_the_round(monkeypatch):
     assert result.success, result.error
     assert asked == ["title-a", "title-b"]
     assert registry.cluster_stats(registry.get("title-a"))["cooling"] is True
+
+
+def test_infer_benches_and_hands_over_a_round_that_never_got_an_answer(monkeypatch):
+    """The non-streaming entry point, same verdict: the retry budget spent on
+    silence benches its endpoint, and a sibling takes the round.
+
+    Matters most for the callers that have no retry logic of their own (titles,
+    summaries, memories, skill steps): for them a timed-out endpoint used to mean
+    an empty title and no second chance until the next turn.
+    """
+    monkeypatch.setenv("MODEL_API_MAX_RETRIES", "1")  # 2 sends per endpoint
+    monkeypatch.setenv("MODEL_API_RETRY_DELAY", "0")
+    monkeypatch.setenv("MODEL_CLUSTER_USE_COOLDOWN", "0")
+    monkeypatch.setenv("MODEL_CLUSTER_COOLDOWN", "3600")
+    registry = ModelRegistry()
+    for model_id in ("helper-a", "helper-b"):
+        registry.register(ModelConfig(
+            model_id=model_id,
+            api_base="http://localhost:9999",
+            model_name=model_id,
+            api_protocol="openai",
+            labels=["helper"],
+        ))
+    runtime = Runtime(model_registry=registry, tool_registry=ToolRegistry())
+    asked: list = []
+
+    def unreachable_then_answer(request, **kwargs):
+        model = json.loads(request.data.decode("utf-8"))["model"]
+        asked.append(model)
+        if model == "helper-a":
+            raise socket.timeout("no response within the connect timeout")
+        return _make_resp(json.dumps({
+            "choices": [{"message": {"role": "assistant", "content": "答案"}}],
+        }).encode("utf-8"))
+
+    with patch("urllib.request.urlopen", side_effect=unreachable_then_answer):
+        result = runtime.infer(InferenceRequest(
+            model_id="helper",
+            messages=[Message(role="user", content="材料")],
+            stream=False,
+        ))
+
+    assert result.success, result.error
+    assert asked == ["helper-a", "helper-a", "helper-b"]
+    assert registry.cluster_stats(registry.get("helper-a"))["cooling"] is True
