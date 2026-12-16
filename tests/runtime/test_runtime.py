@@ -2517,6 +2517,69 @@ def test_exec_cli_abandoned_call_is_interruptible_and_not_poisoning():
         _close_real_terminal(sid)
 
 
+def test_exec_cli_cancel_hands_the_shell_back_before_answering():
+    """Ctrl-C 真的能打断命令，取消后 shell 已经回到提示符。
+
+    两件事叠在一起才会出现「中断后终端被毒化」：信号处置是跟着 fork/exec 继承
+    的 -- 服务进程要是把 SIGINT 设成忽略（守护化启动、测试跑器、嵌入式调用都如
+    此），bash 就把「忽略」传给它跑的每一条命令，^C 只被 tty 回显，命令照跑，
+    提示符再也不出现；而 abort hook 立刻返回的话，紧接着的那次 exec_cli 又把命
+    令喂进这个还没落定的窗口。于是终端看着像坏了：调用只拿回一个 pattern_miss
+    的空屏。spawn 侧把信号处置交还给 shell，取消侧等屏幕落定，两边各钉一半。
+    """
+    import signal
+    import threading
+    import time
+    from runtime import terminal_hub as ss
+    from runtime.builtin_tools_misc import (
+        _render_exec_cli_result,
+        _screen_prompt,
+        cancel_running_command,
+    )
+
+    sid = "cli-cancel-settle"
+    # 复刻现场：本进程忽略 SIGINT，spawn 出去的 shell 及其命令会继承这个处置。
+    previous = signal.getsignal(signal.SIGINT)
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    _open_real_terminal(sid)
+    try:
+        pattern = _warm_terminal(sid)
+        stuck = threading.Thread(
+            target=lambda: _run_cli(sid, "sleep 30; echo NEVER-OUT",
+                                    tool_use_id="call-stuck2", timeout=60000),
+            name="cli-stuck2")
+        stuck.start()
+        time.sleep(1.0)
+
+        assert cancel_running_command(sid, "call-stuck2") is True
+        stuck.join(8)
+
+        info = ss.get_terminal_for_session(sid)
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and not _screen_prompt(info)[0]:
+            time.sleep(0.1)
+        if not _screen_prompt(info)[0]:
+            pid = info.get("pid")
+            children = "?"
+            try:
+                children = open(f"/proc/{pid}/task/{pid}/children").read().strip()
+            except OSError as exc:
+                children = f"?{exc}"
+            tail = ss.read_terminal_tail(info)[-160:]
+            raise AssertionError(
+                f"Ctrl-C 之后 shell 没有回到提示符: tail={tail!r} children={children!r}")
+
+        raw = _cli(sid, "echo AFTER-SETTLE", tool_use_id="call-after2",
+                   prompt_pattern=pattern)
+        after = _render_exec_cli_result(raw)
+        assert "AFTER-SETTLE" in after, (
+            f"result={after!r} completion={raw.get('completion')} "
+            f"tail={ss.read_terminal_tail(info)[-160:]!r}")
+    finally:
+        signal.signal(signal.SIGINT, previous)
+        _close_real_terminal(sid)
+
+
 def test_exec_cli_queued_call_interruptible_without_disturbing_running_call():
     """排队中的调用可被定向中断，且不得替它向 shell 发 Ctrl-C 误伤正在跑的命令。"""
     import threading

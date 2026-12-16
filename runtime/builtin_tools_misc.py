@@ -477,6 +477,51 @@ def _interrupt_terminal(terminal_info: dict) -> None:
         logger.debug("exec_cli interrupt failed: %s", exc)
 
 
+# How long an interrupt may take to land before we stop waiting for it, and how
+# long "the screen has stopped moving" has to last before the shell counts as
+# ready again.
+CANCEL_SETTLE_CAP_SECONDS = 1.0
+CANCEL_SETTLE_QUIET_SECONDS = 0.15
+
+
+def _wait_for_terminal_settle(terminal_info: dict) -> bool:
+    """Wait (bounded) for the terminal to stop printing after an interrupt.
+
+    Ctrl-C stops the command, but the shell is not done: it still redraws its
+    prompt, and its line editor throws away whatever was typed during that
+    window.  An abort hook that answers immediately invites the very next
+    exec_cli call to type its command into that window -- the tty echoes the
+    line, the shell never runs it, and the call comes back as an empty screen
+    with pattern_miss (the prompt it waited for was consumed by the interrupt).
+
+    Returns True once the output has been quiet long enough for the shell to be
+    reading again.  Nothing is consumed: this peeks with a private cursor, so
+    the interrupted call's collector still owns every byte in its range.
+    """
+    cap = env_float("TERMINAL_CANCEL_SETTLE_CAP_SECONDS",
+                    CANCEL_SETTLE_CAP_SECONDS)
+    quiet = env_float("TERMINAL_CANCEL_SETTLE_QUIET_SECONDS",
+                      CANCEL_SETTLE_QUIET_SECONDS)
+    if cap <= 0:
+        return False
+    check_interval = max(0.005, env_float("OUTPUT_CHECK_INTERVAL", 0.05))
+    deadline = time.monotonic() + cap
+    last_change = time.monotonic()
+    cursor = _terminal_buffer_end(terminal_info)
+    while True:
+        text, cursor = _take_terminal_output(terminal_info, cursor)
+        now = time.monotonic()
+        if text:
+            last_change = now
+        elif now - last_change >= quiet or _screen_prompt(terminal_info)[0]:
+            return True
+        if now >= deadline:
+            # Out of patience: answer with what the screen actually shows, not
+            # with the fact that the window closed.
+            return bool(_screen_prompt(terminal_info)[0])
+        time.sleep(check_interval)
+
+
 def cancel_running_command(session_id: str, tool_use_id: str = "") -> bool:
     """Interrupt the exec_cli call(s) still in flight on a session's terminal.
 
@@ -510,6 +555,10 @@ def cancel_running_command(session_id: str, tool_use_id: str = "") -> bool:
             running_cancelled = True
     if running_cancelled:
         _interrupt_terminal(terminal_info)
+        # Hand the shell back ready.  Without this the caller's next exec_cli
+        # call types into the window where the shell is still unwinding SIGINT,
+        # and its command line is echoed and then discarded.
+        _wait_for_terminal_settle(terminal_info)
     return cancelled
 
 

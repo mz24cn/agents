@@ -53,6 +53,24 @@ from runtime.common import (
 
 logger = logging.getLogger("runtime.terminal_hub")
 
+#: Signal dispositions the spawned shell is handed back as "default".
+#:
+#: They are inherited across fork/exec, so whatever this process ignores travels
+#: into bash and from there into every command the shell runs (a caught handler
+#: resets itself at exec; an ignored signal does not).  The one that bites is
+#: SIGINT: a service started with SIGINT ignored -- daemon launch, a test runner,
+#: an embedder -- produces shells whose commands cannot be interrupted at all,
+#: so exec_cli's Ctrl-C is echoed by the tty and the command simply carries on.
+_SHELL_RESET_SIGNALS = tuple(
+    getattr(signal, name)
+    for name in (
+        "SIGINT", "SIGQUIT", "SIGTERM", "SIGHUP", "SIGPIPE", "SIGALRM",
+        "SIGUSR1", "SIGUSR2", "SIGCHLD", "SIGCONT", "SIGTSTP", "SIGTTIN",
+        "SIGTTOU", "SIGWINCH",
+    )
+    if hasattr(signal, name)
+)
+
 
 # Terminal Sessions – in-memory state
 # ---------------------------------------------------------------------------
@@ -624,6 +642,19 @@ def get_or_create_terminal(
             workspace_dir = _get_ws()
             pid, master_fd = pty.fork()
             if pid == 0:
+                # This child is about to become the user's shell, so it gets the
+                # signal dispositions a shell session expects.  They are
+                # inherited across fork/exec: a service process that ignores
+                # SIGINT (daemon launch, a test runner, an embedder) hands that
+                # ignore to bash, and bash passes it on to every command it
+                # runs.  Ctrl-C then does nothing at all -- the tty echoes ^C,
+                # the command keeps running, the shell never redraws its prompt,
+                # and the next exec_cli call types into a busy shell.
+                for sig in _SHELL_RESET_SIGNALS:
+                    try:
+                        signal.signal(sig, signal.SIG_DFL)
+                    except (OSError, ValueError):
+                        pass  # platform without this signal
                 # Child process: change to workspace directory, then start shell
                 try:
                     os.chdir(workspace_dir)
