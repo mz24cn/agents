@@ -86,17 +86,72 @@ def _snapshot_tool_request_context() -> dict:
     return ctx
 
 
-# Socket timeout (seconds) for model API calls (connect + read).
+# Socket timeout (seconds) for model API calls -- a FLOOR, extended per request
+# by _model_api_timeout_for() below.
 # Covers the entire lifecycle: TCP handshake, TLS negotiation, waiting for
 # first response bytes, and each subsequent read on streaming responses.
 # Read dynamically via _get_model_api_timeout() so runtime env changes are
 # picked up without restart.
+_MODEL_API_TIMEOUT_DEFAULT = 120
+
+
 def _get_model_api_timeout() -> int:
     """Return MODEL_API_TIMEOUT (seconds), read dynamically each call."""
     try:
-        return int(os.environ.get("MODEL_API_TIMEOUT", "180"))
+        return int(os.environ.get("MODEL_API_TIMEOUT", str(_MODEL_API_TIMEOUT_DEFAULT)))
     except (TypeError, ValueError):
-        return 300
+        return _MODEL_API_TIMEOUT_DEFAULT
+
+
+# Prompt tokens that buy one extra second of silence.  A model's wait before its
+# first token is mostly the prefill, and the prefill is proportional to the
+# prompt: at the speed a local GPU reads a context, 1000 prompt tokens is about a
+# second.
+_PRE_FILL_TOKENS_PER_TIMEOUT_SECOND = 1000
+
+
+def _model_api_timeout_for(
+    model_id: str,
+    messages: list,
+    tools: Optional[list] = None,
+    prompt_tokens: Optional[int] = None,
+) -> int:
+    """The read budget for THIS request: the floor, plus its own prefill.
+
+    ``MODEL_API_TIMEOUT`` is the silence an endpoint is allowed, and one flat
+    number cannot answer the two opposite questions that silence raises.  Set
+    generously, a request that is never going to be answered -- an endpoint that
+    accepts the connection and then sits on it -- costs the whole wait once per
+    transport retry, on a prompt the endpoint never even had to read.  Set
+    tightly, a large request is killed while it is still being read, and that is
+    not a hypothetical: the context-compression audit trail in
+    ``conversation.json`` recorded sends expiring at 180s, replayed at the same
+    price MODEL_API_MAX_RETRIES times -- 543s of GPU time for no summary -- on
+    requests whose prompt alone ran to a hundred thousand tokens.
+
+    Charging the prompt the way the endpoint does fixes both halves at once: a
+    200 000-token request gets ~320s of patience, a 200-token request gets the
+    120s floor and not a second more.  The pointless wait shrinks in the same
+    move that makes the honest one more generous.
+
+    *prompt_tokens* may be handed in by a caller that measured the request for a
+    decision of its own -- the pre-send context guard walks it every round -- and
+    measuring that list twice is the one cost this function must not add.  With
+    nothing handed in it walks the CJK-aware estimate itself, corrected by what
+    this model's provider has reported for it before.  Both estimates err high on
+    purpose: too patient costs a late error message, too impatient costs a minute
+    of GPU work and a replay.
+    """
+    floor = _get_model_api_timeout()
+    tokens = int(prompt_tokens or 0)
+    if tokens <= 0:
+        try:
+            tokens = estimate_chat_prompt_tokens_calibrated(
+                messages, tools if tools else None, model_id or ""
+            )
+        except Exception:  # noqa: BLE001 - a budget is never worth a traceback
+            tokens = 0
+    return floor + max(0, tokens) // _PRE_FILL_TOKENS_PER_TIMEOUT_SECOND
 
 
 # CONTEXT_OUTPUT_RESERVE_TOKENS (tokens): completion space the pre-send context
@@ -347,6 +402,40 @@ def _cluster_prompt_messages(request: InferenceRequest) -> list:
     if request.text is not None:
         return [Message(role="user", content=request.text)]
     return []
+
+
+# ---------------------------------------------------------------------------
+# Reading a streamed answer that this caller will not relay as a stream
+# ---------------------------------------------------------------------------
+
+def _read_stream_body(http_resp) -> bytes:
+    """Drain a streamed response body piece by piece and hand back the bytes.
+
+    Used by :meth:`Runtime.infer` when the request asked for a streamed answer
+    (``InferenceRequest.stream``).  Nothing here interprets anything: the bytes
+    go to the protocol adapter's own buffered SSE hook -- the one every adapter
+    already implements for ``parse_response(..., stream=True)`` -- so a round
+    that is *collected* instead of *relayed* keeps the exact
+    :class:`InferenceResult` shape its callers expect, tool calls, thinking
+    trace and token usage included.
+
+    What changes is when the reads happen.  ``urlopen(timeout=N)`` puts N on the
+    socket as a per-read deadline (see ``proxy_transport``), and a non-streaming
+    request leaves that socket silent for the whole generation: an endpoint that
+    is merely busy -- a near-full-window prefill, a model thinking out loud --
+    is then indistinguishable from one that is stuck, and the wait is paid again
+    for every transport retry.  Asked to stream, the same endpoint starts
+    handing over bytes at its first token, so the deadline now fires only on a
+    stream that genuinely went silent.
+
+    Draining line by line is what makes that difference real at the socket:
+    a single ``read()`` on a streamed body would sit on one silent socket for as
+    long as the provider needs to assemble the whole answer.
+    """
+    chunks = []
+    for line in http_resp:
+        chunks.append(line)
+    return b"".join(chunks)
 
 
 def _wait_model_retry(attempt: int, cancel_event: Optional[object] = None) -> bool:
@@ -1696,19 +1785,33 @@ class Runtime:
                 cluster_tried = frozenset({model_config.model_id})
                 cluster_failovers = 0
             request_messages = _prepare_reasoning_for_tool_rounds(messages, model_config)
+            # ``stream`` here asks the ENDPOINT for a streamed answer, not for a
+            # streamed caller: the round is still collected and returned as one
+            # InferenceResult (see _read_stream_body).  Callers that need nothing
+            # relayed but cannot afford a silently busy endpoint -- context
+            # compression above all -- set it; everyone else keeps the single
+            # JSON body they always got.
+            want_stream = bool(getattr(request, "stream", False))
             url, headers, body_bytes = protocol.build_request(
                 config=inference_model_config,
                 messages=request_messages,
                 tools=tools if tools else None,
-                stream=False,
+                stream=want_stream,
             )
 
             # Send HTTP request. Transient failures are retried here, below
             # the tool loop, so an already completed tool invocation is never
-            # repeated. Non-streaming calls cannot have exposed model output
-            # before urlopen/read completes, making the whole request retry-safe.
+            # repeated.  Nothing of this round can reach the caller before the
+            # response is complete -- a streamed body is collected below, not
+            # relayed -- which is what keeps the whole request retry-safe.
             round_start = time.monotonic()
-            api_timeout = _get_model_api_timeout()
+            # A budget charged to this request rather than to the clock: the
+            # MODEL_API_TIMEOUT floor plus the prefill this endpoint must read
+            # before its first token (see _model_api_timeout_for).
+            api_timeout = _model_api_timeout_for(
+                getattr(model_config, "model_id", "") or request.model_id,
+                request_messages, tools if tools else None,
+            )
             max_retries = _get_model_api_max_retries()
             headers.setdefault("User-Agent", _DEFAULT_USER_AGENT)
             http_req = urllib.request.Request(
@@ -1722,7 +1825,10 @@ class Runtime:
                     with open_request(
                         http_req, timeout=api_timeout, proxy=model_proxy
                     ) as http_resp:
-                        response_data = http_resp.read()
+                        if want_stream:
+                            response_data = _read_stream_body(http_resp)
+                        else:
+                            response_data = http_resp.read()
                     break
                 except urllib.error.HTTPError as exc:
                     error_body = ""
@@ -1960,7 +2066,9 @@ class Runtime:
 
             # Parse response
             try:
-                response_messages, round_token_stat = protocol.parse_response(response_data, stream=False)
+                response_messages, round_token_stat = protocol.parse_response(
+                    response_data, stream=want_stream
+                )
             except Exception as exc:
                 # The endpoint answered, but in a shape this client cannot read --
                 # which is a model-side failure, not something a resend to the same
@@ -4281,11 +4389,23 @@ class Runtime:
                 tools=tools if tools else None, stream=True,
             )
 
-            api_timeout = _get_model_api_timeout()
+            api_timeout = _model_api_timeout_for(
+                getattr(model_config, "model_id", "") or request.model_id,
+                # The context guard measured this round's messages for its own
+                # verdict a few lines above, in the calibrated units the endpoint
+                # will charge; asking for the same walk again to price the socket
+                # would double the one measurement every round already pays for.
+                # It is 0 when the guard is inert (no known window), which is the
+                # case the helper measures for itself.
+                request_messages, tools if tools else None,
+                prompt_tokens=sent_prompt_estimate,
+            )
             infer_timeout = _get_model_infer_timeout()
             max_output_chars = _get_max_infer_output_chars()
             # MODEL_INFER_TIMEOUT is a per-round wall-clock cap, while
-            # MODEL_API_TIMEOUT remains the socket-level connect/read timeout.
+            # MODEL_API_TIMEOUT is the floor under the socket-level silence
+            # budget, which grows with the prompt being sent (see
+            # _model_api_timeout_for).
             # For urlopen we use the smaller of the two so a stream that goes
             # idle can still be interrupted before a per-round guard would fire.
             effective_timeout = (

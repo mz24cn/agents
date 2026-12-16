@@ -2989,6 +2989,19 @@ class ContextManager:
                 infer_request = InferenceRequest(
                     model_id=model_id,
                     messages=[_Message(role="user", content=prompt)],
+                    # Ask for the answer in pieces.  This request is the most
+                    # expensive one the runtime sends -- a window-sized slice of
+                    # the session plus a thinking trace -- and it runs where the
+                    # caller can show nothing of it.  A non-streaming call
+                    # leaves the socket silent until the model is done, so
+                    # MODEL_API_TIMEOUT, a deadline on silence rather than on
+                    # work, cannot tell "still summarising" from "never
+                    # answering" and pays for the whole generation again on
+                    # every retry.  Streamed, the first token restarts that
+                    # clock over and over, and the round is collected below into
+                    # the same InferenceResult as before (Runtime.infer,
+                    # _read_stream_body).
+                    stream=True,
                 )
                 result = self._infer_fn(infer_request)
                 # A FAILED result must never be parsed as model output: on

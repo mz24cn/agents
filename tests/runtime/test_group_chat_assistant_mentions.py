@@ -1071,8 +1071,13 @@ def test_group_chat_sse_heartbeat_during_long_wait(monkeypatch):
 
 
 def test_model_api_timeout_default(monkeypatch):
-    """MODEL_API_TIMEOUT is the model-call timeout; no round timeout remains."""
+    """MODEL_API_TIMEOUT is the model-call timeout; no round timeout remains.
+
+    It is the FLOOR of that timeout: what a request pays on top of it is its own
+    prompt's prefill (Runtime._model_api_timeout_for), so a one-line question
+    that goes nowhere stops costing the same patience as a full-window one.
+    """
     from runtime.runtime import _get_model_api_timeout
 
     monkeypatch.delenv("MODEL_API_TIMEOUT", raising=False)
-    assert _get_model_api_timeout() == 180
+    assert _get_model_api_timeout() == 120

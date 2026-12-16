@@ -460,7 +460,14 @@ class InferenceRequest:
             call back to the caller.
         messages: Optional pre-built message list.
         text: Optional plain text input (convenience shortcut).
-        stream: Whether to use streaming response mode.
+        stream: Whether to ask the endpoint for a streamed answer.  Both entry
+            points honour it, in two different ways: ``infer_stream`` relays the
+            tokens to its caller as they arrive, while ``infer`` collects them
+            and still returns one InferenceResult.  The second form is what
+            lets a caller that has no way to show progress -- context
+            compression, say -- avoid having a long-but-healthy generation cut
+            off by the per-read MODEL_API_TIMEOUT, which counts silence, not
+            elapsed work (see runtime._read_stream_body).
         max_tool_rounds: Maximum number of tool call rounds before stopping.
     """
 
