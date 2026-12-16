@@ -966,6 +966,64 @@ class TestEditFileUnit:
             "    return 2\n"
         )
 
+    def test_diff_mode_applies_patch_whose_added_line_is_a_patch_marker(self, workspace):
+        """A unified diff carrying Begin Patch text as content stays unified.
+
+        The DSL sniff used to be a substring test over the whole patch, so a
+        perfectly valid diff that added a line reading ``*** Begin Patch`` --
+        patching a doc that describes that very DSL -- was handed to the DSL
+        converter, came back as an empty patch, wrote nothing, and edit_file
+        reported NoChange on a patch that was fine.
+        """
+        test_file = workspace / "dsl_doc.txt"
+        test_file.write_text("0\n0\n0\n", encoding="utf-8")
+        patch = (
+            "--- dsl_doc.txt\n"
+            "+++ dsl_doc.txt\n"
+            "@@ -1,3 +1,3 @@\n"
+            " 0\n"
+            "-0\n"
+            "+*** Begin Patch\n"
+            " 0\n"
+        )
+
+        result = _json.loads(_edit_file("dsl_doc.txt", "diff", patch=patch))
+
+        assert "error" not in result, f"Unexpected error: {result}"
+        assert test_file.read_text(encoding="utf-8") == "0\n*** Begin Patch\n0\n"
+
+    def test_diff_mode_applies_patch_whose_context_carries_patch_markers(self, workspace):
+        """Removed and context lines holding markers are content, not syntax."""
+        test_file = workspace / "dsl_doc2.txt"
+        test_file.write_text("keep\n*** Update File: old.py\n*** End Patch\ntail\n",
+                             encoding="utf-8")
+        patch = (
+            "--- dsl_doc2.txt\n"
+            "+++ dsl_doc2.txt\n"
+            "@@ -1,4 +1,3 @@\n"
+            " keep\n"
+            "-*** Update File: old.py\n"
+            " *** End Patch\n"
+            " tail\n"
+        )
+
+        result = _json.loads(_edit_file("dsl_doc2.txt", "diff", patch=patch))
+
+        assert "error" not in result, f"Unexpected error: {result}"
+        assert test_file.read_text(encoding="utf-8") == "keep\n*** End Patch\ntail\n"
+
+    def test_patch_sniff_requires_the_marker_to_be_the_line(self):
+        """The DSL sniff looks at the start of a line, not at the whole text."""
+        from runtime.builtin_tools_coding import _looks_like_begin_patch
+
+        assert _looks_like_begin_patch(
+            "*** Begin Patch\n*** Update File: a.py\n@@\n+x\n*** End Patch\n") is True
+        assert _looks_like_begin_patch("*** Update File: a.py\n@@\n+x\n") is True
+        # ... and every diff-prefixed spelling of the same text is a content line.
+        for prefix in ("+", "-", " ", "+ ", "\t", "  "):
+            assert _looks_like_begin_patch(f"{prefix}*** Begin Patch") is False, prefix
+            assert _looks_like_begin_patch(f"{prefix}*** Update File: a.py") is False, prefix
+
     def test_diff_mode_returns_patch_diagnostics(self, workspace):
         """PatchFailed includes patch output so callers can diagnose failures."""
         test_file = workspace / "diagnostic.txt"

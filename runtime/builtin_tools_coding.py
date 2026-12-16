@@ -1385,12 +1385,46 @@ def _convert_begin_patch_format(patch: str, rel_path: str, resolved_path: Option
     return _rewrite_unified_hunk_counts("\n".join(result) + "\n")
 
 
+# Markers of the "*** Begin Patch" DSL (emitted by some LLMs).  They only count
+# when they *are* the line -- see _looks_like_begin_patch.
+BEGIN_PATCH_MARKERS = (
+    "*** Begin Patch",
+    "*** End Patch",
+    "*** Update File:",
+    "*** Add File:",
+    "*** Delete File:",
+)
+
+
+def _looks_like_begin_patch(patch: str) -> bool:
+    """Is this text the ``*** Begin Patch`` DSL rather than a unified diff?
+
+    A marker only counts when it starts the line.  A unified diff is free to
+    carry that same text as *content*: patching a doc that describes this very
+    DSL adds a line reading ``*** Begin Patch``, and a line carrying it always
+    has a diff prefix (``+``, ``-``, or the context space).  Anchoring at column
+    0 keeps such a patch on the unified path instead of converting it away --
+    converting it produced an empty patch, so the edit looked like a no-op and
+    edit_file reported ``NoChange`` on a patch that was perfectly valid.
+
+    Column-0 anchoring is also what _convert_begin_patch_format itself
+    understands, so an indented marker would not have survived conversion
+    either way.
+    """
+    return any(line.startswith(BEGIN_PATCH_MARKERS) for line in patch.splitlines())
+
+
 def _normalize_patch_for_path(patch: str, rel_path: str, resolved_path: Optional[str] = None) -> str:
     patch = _strip_diff_fence(patch)
 
     # Handle "*** Begin Patch" format (used by some LLMs)
-    if "*** Begin Patch" in patch:
-        patch = _convert_begin_patch_format(patch, rel_path, resolved_path)
+    if _looks_like_begin_patch(patch):
+        converted = _convert_begin_patch_format(patch, rel_path, resolved_path)
+        # An empty conversion means "nothing here looks like an update hunk".
+        # Keep the original text so the patch step reports the real problem
+        # instead of silently being handed an empty patch.
+        if converted:
+            patch = converted
 
     lines = patch.splitlines(keepends=True)
     first_text = next((line.lstrip() for line in lines if line.strip()), "")
