@@ -22,7 +22,11 @@ the next request that steers away from it:
     its stream cut short, or timed out on every send without accepting a token; a
     round that was simply answered is never replayed, and neither is one that
     timed out after it started producing text (that one benches its endpoint and
-    ends there).
+    ends there);
+  * a refusal is cheap and silence is not, so a round whose members refused keeps
+    moving until the pool itself is asked, while a round whose members went quiet
+    counts moves against ``MODEL_CLUSTER_FAILOVER`` -- and if it stops with
+    members still standing, the error says who was left and why.
 """
 
 import io
@@ -1206,3 +1210,136 @@ def test_infer_benches_and_hands_over_a_round_that_never_got_an_answer(monkeypat
     assert result.success, result.error
     assert asked == ["helper-a", "helper-a", "helper-b"]
     assert registry.cluster_stats(registry.get("helper-a"))["cooling"] is True
+
+
+def test_a_refusal_walks_the_whole_pool_before_giving_up(pool_server):
+    """Every eligible member broke, and the round still got an answer.
+
+    The shape this pool exists for: a label whose eligible members are all out of
+    balance (402 / 429 "insufficient balance"), while one more member sits at the
+    back of the ranking because it is not a first choice for *this* request -- a
+    text-only endpoint under a request carrying an image.  A refusal costs about a
+    second, so counting moves against a constant of 2 ended the round one member
+    short of the endpoint that could answer it; the bound that matters is the pool
+    itself, which asking each member once already enforces.
+    """
+    srv = pool_server
+    registry = _registry(srv)
+    # pool-d is the member this request demotes (no "vlm", and no read_image
+    # bridge here): it is last in the ranking, not out of it.
+    for model_id in ("pool-c", "pool-d"):
+        registry.register(ModelConfig(
+            model_id=model_id,
+            api_base="http://localhost:9999",
+            model_name=model_id,
+            api_protocol="openai",
+            labels=["pool"],
+        ))
+    for model_id in ("pool-a", "pool-b", "pool-c"):
+        registry.get(model_id).labels = ["pool", "vlm"]
+    asked: list = []
+
+    def broke_then_answer(request, **kwargs):
+        model = _body_of(request)["model"]
+        asked.append(model)
+        if model != "pool-d":
+            raise urllib.error.HTTPError(
+                url=request.full_url, code=429, msg="Too Many Requests", hdrs={},
+                fp=io.BytesIO(b'{"error":{"message":"insufficient balance"}}'),
+            )
+        return _make_resp(_openai_sse_text("The last one had credit."))
+
+    status, body = _post_stream(srv, {
+        "session_id": "new",
+        "model_id": "pool",
+        "messages": [{
+            "role": "user", "content": "what is in this picture?",
+            "images": ["data:image/png;base64,AAAA"],
+        }],
+    }, broke_then_answer)
+
+    assert "The last one had credit." in body, body
+    # Each member exactly once, in ranking order, ending on the demoted one.
+    assert asked == ["pool-a", "pool-b", "pool-c", "pool-d"]
+    # The three that named a reason are benched; the one that answered is not.
+    cooling = {
+        mid: registry.cluster_stats(registry.get(mid))["cooling"]
+        for mid in ("pool-a", "pool-b", "pool-c", "pool-d")
+    }
+    assert cooling == {
+        "pool-a": True, "pool-b": True, "pool-c": True, "pool-d": False,
+    }
+
+
+def test_a_quiet_round_still_stops_at_the_failover_cap(pool_server, monkeypatch):
+    """Silence is different: every further ask risks another full timeout.
+
+    Same pool, same bound as before this change -- MODEL_CLUSTER_FAILOVER counts
+    these moves, because a pool of quiet endpoints costs a MODEL_API_TIMEOUT each
+    rather than a second.
+    """
+    monkeypatch.setenv("MODEL_CLUSTER_FAILOVER", "1")
+    srv = pool_server
+    registry = _registry(srv)
+    for model_id in ("pool-c", "pool-d"):
+        registry.register(ModelConfig(
+            model_id=model_id,
+            api_base="http://localhost:9999",
+            model_name=model_id,
+            api_protocol="openai",
+            labels=["pool"],
+        ))
+    asked: list = []
+
+    def all_quiet(request, **kwargs):
+        asked.append(_body_of(request)["model"])
+        raise socket.timeout("no response")
+
+    status, body = _post_stream(srv, {
+        "session_id": "new",
+        "model_id": "pool",
+        "messages": [{"role": "user", "content": "hello"}],
+    }, all_quiet)
+
+    # One move: two endpoints asked out of a pool of four.
+    assert asked == ["pool-a", "pool-b"], asked
+    assert "timed out" in body
+
+
+def test_a_round_that_stopped_early_says_who_was_left(pool_server, monkeypatch):
+    """The error answers the question a dead pool always raises.
+
+    "The Setup page says three endpoints are healthy -- why did this die?"  A
+    round that gave up at its failover cap has to say that, rather than leaving
+    the reader to tell it apart from a label that had nothing left.
+    """
+    monkeypatch.setenv("MODEL_CLUSTER_FAILOVER", "0")
+    srv = pool_server
+    registry = _registry(srv)
+    registry.register(ModelConfig(
+        model_id="pool-c",
+        api_base="http://localhost:9999",
+        model_name="pool-c",
+        api_protocol="openai",
+        labels=["pool"],
+    ))
+
+    def all_broke(request, **kwargs):
+        raise urllib.error.HTTPError(
+            url=request.full_url, code=402, msg="Payment Required", hdrs={},
+            fp=io.BytesIO(b'{"error":{"message":"no prepaid balance"}}'),
+        )
+
+    status, body = _post_stream(srv, {
+        "session_id": "new",
+        "model_id": "pool",
+        "messages": [{"role": "user", "content": "hello"}],
+    }, all_broke)
+
+    assert "no prepaid balance" in body
+    # Two members stood unasked and were perfectly eligible for this request:
+    # the sentence says so, and names the knob that stopped the round.
+    assert "Left unasked: pool-b, pool-c" in body, body
+    assert len(registry.unasked_members(
+        "pool", exclude_ids=frozenset({"pool-a"}),
+    )) == 2

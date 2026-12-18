@@ -378,10 +378,15 @@ def _get_cluster_failovers() -> int:
     is replayed on a sibling -- the failed endpoint has been benched, and this
     round additionally refuses to ask it again (``select(exclude_ids=...)``).
 
-    Bounded per round because the alternative is a loop: the pool itself bounds
-    the number of siblings, and a rollout whose every member fails should end
-    with the last endpoint's error rather than with silence.  ``0`` restores the
-    old behaviour of failing the round on the first unusable answer.
+    It is a floor as well as a ceiling.  A refusal costs about a second, and a
+    pool of six out-of-balance endpoints is exactly the situation a pool exists
+    for, so a round whose failures came back as refusals keeps moving until every
+    member has answered once (the ceiling there is the pool itself, which
+    ``select(exclude_ids=...)`` enforces anyway; see
+    :meth:`Runtime._cluster_round_failover`).  A round whose members went quiet is
+    different: each further ask risks another ``MODEL_API_TIMEOUT``, and this
+    number is what bounds that.  ``0`` restores the old behaviour of failing the
+    round on the first unusable answer.
     """
     try:
         return max(0, int(os.environ.get("MODEL_CLUSTER_FAILOVER", "2")))
@@ -1406,22 +1411,41 @@ class Runtime:
         request: InferenceRequest,
         tried_ids: frozenset,
         failovers: int,
+        slow: bool = False,
     ) -> bool:
         """Whether this round still has a move left, before asking for one.
 
         A cheap guard for failure paths that are about to build their error: it
         answers "is there any point asking the pool?" without touching the pool.
         No for a caller that pinned one endpoint for this request, no before the
-        round has actually asked anyone, and no once the round has spent its
-        ``MODEL_CLUSTER_FAILOVER`` moves.  It does not promise a sibling is
-        available -- that part is the pool's call, and
-        :meth:`_cluster_failover_pick` makes it.
+        round has actually asked anyone, and no once the round has run out of
+        moves.  It does not promise a sibling is available -- that part is the
+        pool's call, and :meth:`_cluster_failover_pick` makes it.
+
+        How many moves it has left depends on what the next ask costs:
+
+        * ``slow=False`` -- the failures came back as answers (a 402, a 429 with a
+          reason, a refused port).  Each costs about a second, and a pool whose
+          members are all out of balance is the very thing a pool is for, so the
+          round keeps going until the pool itself runs out: the ceiling is one
+          ask per member, which ``select(exclude_ids=...)`` enforces whatever
+          this number says.  ``MODEL_CLUSTER_FAILOVER`` is the floor here, so a
+          pool smaller than it changes nothing and ``0`` still means no failover.
+        * ``slow=True`` -- members went quiet rather than refusing (a dial that
+          expired, a connection that answered nothing).  Every further ask risks
+          another full ``MODEL_API_TIMEOUT``, so there the configured number is
+          the ceiling, exactly as before.
         """
         if request.model_config_override is not None or not _get_cluster_failovers():
             return False
         if not tried_ids:
             return False
-        return failovers < _get_cluster_failovers()
+        if slow:
+            return failovers < _get_cluster_failovers()
+        return failovers < max(
+            _get_cluster_failovers(),
+            self._model_registry.pool_size(request.model_id) - 1,
+        )
 
     def _cluster_failover_pick(
         self,
@@ -1502,6 +1526,49 @@ class Runtime:
             picked.model_id, ",".join(sorted(tried_ids)), len(messages),
         )
         return picked, picked.resolved_for_inference()
+
+    def _cluster_unasked_note(
+        self, request: InferenceRequest, messages: list, tried_ids: frozenset,
+    ) -> str:
+        """Who else this label names, appended to a round that gave up.
+
+        A pool failure raises a fair question, and the error sentence is the only
+        place it can be answered: it died, but the Setup page says three more
+        endpoints are fine -- why did this one not use one of them?  Without the
+        answer the reader has to guess between the label having nothing left and
+        this round running out of moves, and those two call for different fixes.
+
+        Says nothing when there was nobody else to ask (the common case, and the
+        pool's own log already covers a genuinely exhausted label) and nothing
+        about a caller that named one endpoint.
+        """
+        if request.model_config_override is not None or not tried_ids:
+            return ""
+        unasked = self._model_registry.unasked_members(
+            request.model_id,
+            prompt_messages=messages,
+            vision_fallback_available=self._vision_fallback_available(),
+            exclude_ids=tried_ids,
+        )
+        if not unasked:
+            return ""
+        names = ", ".join(sorted(name for name, _reason in unasked))
+        reasons = sorted({reason for _name, reason in unasked if reason})
+        if reasons == ["context"]:
+            why = "their context window cannot hold a prompt this large"
+        elif reasons == ["vision"]:
+            why = "they cannot read the images this request carries"
+        elif reasons:
+            why = "they were not eligible for this request"
+        else:
+            # Nothing about them, only about how far this round is allowed to
+            # move: MODEL_CLUSTER_FAILOVER was reached while they stood unused.
+            return (
+                f"\nLeft unasked: {names} -- available, but one round moves at "
+                f"most {_get_cluster_failovers()} time(s) "
+                f"(MODEL_CLUSTER_FAILOVER)."
+            )
+        return f"\nLeft unasked: {names} -- {why}."
 
     def _apply_vlm_image_fallback(self, model_config, messages: list) -> list:
         """Transcribe attached images into text when the model cannot see them.
@@ -1902,6 +1969,12 @@ class Runtime:
                             " The endpoint named a reason that replaying the request "
                             "cannot change, so this was not retried."
                         )
+                    # And who else this label names.  "The Setup page says three
+                    # more endpoints are healthy" is a fair question at this point,
+                    # and this round is the only one that knows the answer: either
+                    # the pool is spent, or what is left of it is not eligible for
+                    # this request.
+                    failure += self._cluster_unasked_note(request, messages, cluster_tried)
                     return InferenceResult(
                         success=False,
                         messages=messages,
@@ -1945,7 +2018,7 @@ class Runtime:
                         why = f"{attempt + 1} send(s) without an answer ({note})"
                         self._model_registry.mark_failure(model_config, why=why)
                         if self._cluster_round_failover(
-                            request, cluster_tried, cluster_failovers
+                            request, cluster_tried, cluster_failovers, slow=True
                         ):
                             switched = self._cluster_failover_pick(
                                 request, model_config, inference_model_config,
@@ -1965,6 +2038,9 @@ class Runtime:
                                 # with a capital; the note itself is a phrase.
                                 note[:1].upper() + note[1:]
                                 + _model_attempts_note(attempt + 1)
+                                + self._cluster_unasked_note(
+                                    request, messages, cluster_tried
+                                )
                             ),
                             error_code="TIMEOUT",
                         )
@@ -4585,6 +4661,7 @@ class Runtime:
                             # budget; the one that just failed spent its own.
                             round_retry_count = 0
                             continue
+                    detail += self._cluster_unasked_note(request, messages, cluster_tried)
                     yield Message(role="assistant", timestamp=_now_iso(), content=f"Error: {detail}")
                 elif _is_timeout_error(exc):
                     note = _model_timeout_note(exc, effective_timeout)
@@ -4611,7 +4688,7 @@ class Runtime:
                     )
                     self._model_registry.mark_failure(model_config, why=why)
                     if self._cluster_round_failover(
-                        request, cluster_tried, cluster_failovers
+                        request, cluster_tried, cluster_failovers, slow=True
                     ):
                         switched = self._cluster_failover_pick(
                             request, model_config, inference_model_config,
@@ -4636,6 +4713,9 @@ class Runtime:
                         content=(
                             f"Error: {note}"
                             + _model_attempts_note(round_retry_count + 1)
+                            + self._cluster_unasked_note(
+                                request, messages, cluster_tried
+                            )
                         ),
                     )
                 else:
@@ -5085,7 +5165,7 @@ class Runtime:
                         ),
                     )
                     if self._cluster_round_failover(
-                        request, cluster_tried, cluster_failovers
+                        request, cluster_tried, cluster_failovers, slow=True
                     ):
                         switched = self._cluster_failover_pick(
                             request, model_config, inference_model_config,

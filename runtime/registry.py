@@ -38,9 +38,10 @@ _FIT_RATIO = 0.9
 
 #: ``MODEL_CLUSTER_COOLDOWN`` -- how long a model is benched once a round proved
 #: its endpoint unusable: it answered with a failure no resend could change
-#: (``is_fatal_model_error``); it could not be reached at all, which one send
-#: settles (``MODEL_API_CONNECT_TIMEOUT``); or it spent the round's whole
-#: transport retry budget (``MODEL_API_MAX_RETRIES``) timing out on nothing.
+#: (``is_fatal_model_error``), or it spent the round's whole transport retry
+#: budget (``MODEL_API_MAX_RETRIES``) without an answer, whether that was failing
+#: to connect (``MODEL_API_CONNECT_TIMEOUT`` a send) or connecting and going
+#: silent.
 #: Benched means it sits last in its pool's ranking.  This is the failover window:
 #: during it every label request lands on another member of the pool, and
 #: afterwards the model re-enters the ranking on its own.
@@ -337,7 +338,73 @@ class ModelRegistry(LabelIndexMixin):
             config.last_used_at = 0.0
             config.last_failure_at = 0.0
 
+    def pool_size(self, model_id: str) -> int:
+        """How many endpoints this label names, benches and eligibility aside.
+
+        A caller deciding *how many more times it may ask* needs the size of the
+        pool rather than a constant: one member per ask is already the hard
+        ceiling (``select(exclude_ids=...)`` makes asking twice impossible), and
+        a label naming six endpoints has six answers to try.  A name that is one
+        endpoint's ``model_id`` counts as nothing to walk -- there is nobody else
+        under a name.
+        """
+        return len(self._pool(model_id))
+
+    def unasked_members(
+        self,
+        model_id: str,
+        *,
+        prompt_messages: Optional[list] = None,
+        vision_fallback_available: bool = False,
+        exclude_ids: Optional[Iterable[str]] = None,
+    ) -> list:
+        """Members of this label a caller has not asked, and what held them back.
+
+        The reporting counterpart of :meth:`select`: a round that gave up should
+        say whether the label really had nothing left, or whether it stopped at
+        its failover cap while members were still standing -- and if so, why they
+        were not first choice.  Benching is not one of those reasons (a benched
+        member ranks last but is still askable), so an empty reason means
+        "available, and this caller chose to stop".
+
+        Returns:
+            ``(model_id, reason)`` pairs, reason one of ``""`` (available),
+            ``"context"`` (its window cannot hold this prompt), ``"vision"``
+            (the request carries images it cannot read).  Empty when the label
+            names one endpoint or nothing else is left.
+        """
+        has_image = any(
+            getattr(message, "images", None)
+            for message in (prompt_messages or [])
+            if getattr(message, "role", "") == "user"
+        )
+        out = []
+        for config in self._pool(model_id, frozenset(exclude_ids or ())):
+            if not self._prompt_fits(config, prompt_messages):
+                out.append((config.model_id, "context"))
+            elif (
+                has_image
+                and "vlm" not in (config.labels or [])
+                and not vision_fallback_available
+            ):
+                out.append((config.model_id, "vision"))
+            else:
+                out.append((config.model_id, ""))
+        return out
+
     # -- cluster internals -----------------------------------------------------
+
+    def _pool(self, model_id: str, exclude: frozenset = frozenset()) -> list:
+        """Every endpoint under this label that is neither disabled nor excluded."""
+        wanted = parse_labels(model_id)
+        if not wanted:
+            return []
+        return [
+            config for config in self._models.values()
+            if all(label in (config.labels or []) for label in wanted)
+            and DISABLED_LABEL not in (config.labels or [])
+            and config.model_id not in exclude
+        ]
 
     def _pick(
         self, model_id: str, prompt_messages: Optional[list],
@@ -367,12 +434,7 @@ class ModelRegistry(LabelIndexMixin):
         wanted = parse_labels(model_id)
         if not wanted:
             return None, []
-        pool = [
-            config for config in self._models.values()
-            if all(label in (config.labels or []) for label in wanted)
-            and DISABLED_LABEL not in (config.labels or [])
-            and config.model_id not in exclude
-        ]
+        pool = self._pool(model_id, exclude)
         if not pool:
             if exclude:
                 _logger.info(
