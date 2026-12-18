@@ -475,20 +475,6 @@ def _model_attempts_note(attempts: int) -> str:
     return f" ({count} attempts, {count - 1} retried after backoff)"
 
 
-def _is_dial_timeout(exc: BaseException) -> bool:
-    """Whether this failure says the connection was never made.
-
-    The one timeout that carries no ambiguity.  A send that timed out *after*
-    connecting might be a model still computing, so it takes a spent retry budget
-    (MODEL_API_MAX_RETRIES) before it counts as anything; a dial that timed out
-    means the request never left this machine -- nothing is running on the other
-    end, nothing was billed, and re-dialling a dead address only costs another
-    MODEL_API_CONNECT_TIMEOUT.  So one of these is already a verdict, and the
-    endpoint is benched and the round handed to a sibling on the first failure.
-    """
-    return isinstance(getattr(exc, "reason", exc), DialTimeout)
-
-
 def _model_timeout_note(exc: BaseException, read_timeout) -> str:
     """Name the half of the call that ran out of time.
 
@@ -1926,11 +1912,6 @@ class Runtime:
                     if (
                         _is_retryable_model_error(exc)
                         and attempt < max_retries
-                        # A failed dial is not "transient, send it again": the
-                        # budget for reaching this address has already been paid
-                        # and re-paying it changes nothing.  Fall through to the
-                        # verdict below on the first failure instead of the last.
-                        and not _is_dial_timeout(exc)
                     ):
                         _logger.warning(
                             "infer transient connection error; retrying | url=%s "
@@ -1946,25 +1927,22 @@ class Runtime:
                             "infer timeout | url=%s timeout=%ss err=%s",
                             url, api_timeout, note,
                         )
-                        # Two different failures land here, and the transport now
-                        # tells them apart (MODEL_API_CONNECT_TIMEOUT).  A dial that
-                        # expired means the request never left this machine, so
-                        # nothing can be running on the other end and nothing was
-                        # billed -- and re-dialling a dead address buys the same
-                        # failure at the same price.  The first one is therefore the
-                        # verdict.  A connection that was made and then went silent
-                        # is not: that can be a model that is merely slow, which is
-                        # why it takes the round's whole transport budget
-                        # (MODEL_API_MAX_RETRIES) of pure silence to count as
-                        # anything.  Either way the endpoint is benched the way one
-                        # that named a reason is (MODEL_CLUSTER_COOLDOWN) -- leaving
-                        # it in rotation would pay the wait on every later request --
-                        # and the round is handed on as well, because it produced
-                        # nothing at all: nothing reached the caller, no tool ran.
-                        why = (
-                            note if _is_dial_timeout(exc)
-                            else f"{attempt + 1} send(s) without an answer ({note})"
-                        )
+                        # Two different failures land here and the transport now
+                        # tells them apart (MODEL_API_CONNECT_TIMEOUT): a dial that
+                        # expired, or a connection that was made and then went
+                        # silent.  Both spend the round's whole transport budget
+                        # (MODEL_API_MAX_RETRIES) with the same backoff, because a
+                        # failed dial is usually the network or an endpoint that is
+                        # restarting -- which is exactly what a retry is for.  The
+                        # difference is what each attempt costs: a dial is paid at
+                        # MODEL_API_CONNECT_TIMEOUT, so an address that is really
+                        # down is settled in seconds instead of minutes.  A budget
+                        # spent either way benches the endpoint the way one that
+                        # named a reason does (MODEL_CLUSTER_COOLDOWN) -- keeping it
+                        # in rotation would pay that wait on every later request --
+                        # and the round is handed on too, because it produced
+                        # nothing: nothing reached the caller, no tool ran.
+                        why = f"{attempt + 1} send(s) without an answer ({note})"
                         self._model_registry.mark_failure(model_config, why=why)
                         if self._cluster_round_failover(
                             request, cluster_tried, cluster_failovers
@@ -4449,11 +4427,6 @@ class Runtime:
                     if (
                         _is_retryable_model_error(exc, connect_error_body)
                         and round_retry_count < max_retries
-                        # ... unless the transport says the connection was never
-                        # made: re-dialling a dead address costs another
-                        # MODEL_API_CONNECT_TIMEOUT for the same failure, so the
-                        # reporting path below benches it on the first one.
-                        and not _is_dial_timeout(exc)
                     ):
                         round_retry_count += 1
                         _logger.warning(
@@ -4620,23 +4593,21 @@ class Runtime:
                         url, effective_timeout, note,
                     )
                     # Two failures arrive here, told apart by the transport
-                    # (MODEL_API_CONNECT_TIMEOUT).  A dial that expired is judged on
-                    # the first send: the request never left this machine, so nothing
-                    # is being computed on the other end, and dialling a dead address
-                    # again costs the same wait for the same nothing.  A connection
-                    # that was made and then stayed silent arrives only with the
-                    # round's whole transport budget (MODEL_API_MAX_RETRIES) spent,
-                    # because that shape can also be a model that is merely slow.
-                    # Both bench the endpoint (MODEL_CLUSTER_COOLDOWN) -- a dead
-                    # address left in rotation costs the wait on every request -- and
-                    # both hand the round on: it accepted no token and ran no tool, so
-                    # asking a member this round has not asked duplicates nothing.
+                    # (MODEL_API_CONNECT_TIMEOUT): a dial that expired, or a
+                    # connection that was made and then went silent.  Both spend the
+                    # round's whole transport budget (MODEL_API_MAX_RETRIES) with the
+                    # same backoff, because a failed dial is usually the network or an
+                    # endpoint that is restarting -- precisely what retrying is for.
+                    # What the split buys is the price of each attempt: a dial is paid
+                    # at MODEL_API_CONNECT_TIMEOUT, so an address that is really down
+                    # costs 30s a send instead of the full request timeout.  A budget
+                    # spent either way benches the endpoint (MODEL_CLUSTER_COOLDOWN) --
+                    # a dead address left in rotation costs that wait on every request
+                    # -- and hands the round on: it accepted no token and ran no tool,
+                    # so asking a member this round has not asked duplicates nothing.
                     why = (
-                        note if _is_dial_timeout(exc)
-                        else (
-                            f"{round_retry_count + 1} send(s) without an answer "
-                            f"({note})"
-                        )
+                        f"{round_retry_count + 1} send(s) without an answer "
+                        f"({note})"
                     )
                     self._model_registry.mark_failure(model_config, why=why)
                     if self._cluster_round_failover(

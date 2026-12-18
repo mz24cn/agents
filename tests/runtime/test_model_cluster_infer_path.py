@@ -728,8 +728,10 @@ def test_a_dead_address_is_reported_as_a_dead_address(pool_server, monkeypatch):
     """
     srv = pool_server
     registry = _registry(srv)
-    # Three sends were allowed per endpoint; a dead address now spends one of
-    # them, because re-dialling cannot succeed where the dial just failed.
+    # A dead address spends the same retry budget as any other timeout -- a dial
+    # that fails is often the network or an endpoint that is restarting, which is
+    # what the retries exist for.  The separate dial budget changes the price of
+    # each attempt, not the number of them.
     monkeypatch.setenv("MODEL_API_MAX_RETRIES", "2")
     monkeypatch.setenv("MODEL_API_RETRY_DELAY", "0")
     dead = DialTimeout("api.dead.example", 443, 30.0)
@@ -747,20 +749,23 @@ def test_a_dead_address_is_reported_as_a_dead_address(pool_server, monkeypatch):
 
     assert "no connection to api.dead.example:443 within 30s" in body, body
     assert "timed out after" not in body, body
-    assert dials == ["pool-a", "pool-b"], dials
+    # Three sends each, and both land in the cooldown: the budget is the evidence.
+    assert dials == ["pool-a"] * 3 + ["pool-b"] * 3, dials
     # Still a timeout for every other decision: retryable, and benching.
     assert registry.cluster_stats(registry.get("pool-a"))["cooling"] is True
+    assert registry.cluster_stats(registry.get("pool-b"))["cooling"] is True
 
 
-def test_a_dead_address_costs_one_send_and_a_sibling_takes_the_round(
-        pool_server, monkeypatch):
-    """The whole point of separating the dial is that it needs no second try.
+def test_a_dead_address_is_retried_before_it_is_benched(pool_server, monkeypatch):
+    """One failed dial is not a verdict.
 
     A read timeout is ambiguous -- the model may be thinking -- so it takes the
-    round's retry budget before it counts as anything.  A dial timeout is not
-    ambiguous: the request never left, so nothing was computed and nothing was
-    billed.  The endpoint is benched on the spot and a sibling takes the round
-    inside the same request, having been asked once.
+    round's retry budget before it counts as anything, and a dial timeout earns
+    the same benefit of the doubt: a flaky link or an endpoint mid-restart
+    recovers on the second or third try.  What the separate dial budget buys is
+    the price of doubting it -- three short waits instead of three long ones.
+    Spend the budget and the endpoint is benched, and a sibling takes the round
+    inside the same request.
     """
     srv = pool_server
     registry = _registry(srv)
@@ -783,14 +788,84 @@ def test_a_dead_address_costs_one_send_and_a_sibling_takes_the_round(
     }, dead_then_alive)
 
     assert "Answered by the sibling." in body, body
-    assert dials == ["pool-a", "pool-b"], dials
+    assert dials == ["pool-a"] * 3 + ["pool-b"], dials
     assert registry.cluster_stats(registry.get("pool-a"))["cooling"] is True
     assert registry.cluster_stats(registry.get("pool-b"))["cooling"] is False
 
 
-def test_a_dead_address_named_once_still_reports_one_send(monkeypatch):
-    """No pool to move to, so the chat at least learns it was one short wait and
-    not three long ones: the attempt count is what makes the sentence actionable.
+def test_a_dial_that_failed_once_is_simply_tried_again(pool_server, monkeypatch):
+    """The shape the retries are there for: a link that blipped, an endpoint that
+    was restarting.  The next send gets through, so nothing is benched and no
+    sibling is asked -- one failed dial is a retry, a spent budget is a verdict.
+    """
+    srv = pool_server
+    registry = _registry(srv)
+    monkeypatch.setenv("MODEL_API_MAX_RETRIES", "2")
+    monkeypatch.setenv("MODEL_API_RETRY_DELAY", "0")
+    dead = DialTimeout("api.dead.example", 443, 30.0)
+    dials: list = []
+
+    def flaky(request, **kwargs):
+        model = _body_of(request)["model"]
+        dials.append(model)
+        if len(dials) == 1:
+            raise urllib.error.URLError(dead)
+        return _make_resp(_openai_sse_text("Answered after one retry."))
+
+    status, body = _post_stream(srv, {
+        "session_id": "new",
+        "model_id": "pool",
+        "messages": [{"role": "user", "content": "hello"}],
+    }, flaky)
+
+    assert "Answered after one retry." in body, body
+    assert dials == ["pool-a", "pool-a"], dials
+    assert registry.cluster_stats(registry.get("pool-a"))["cooling"] is False
+
+
+def test_infer_retries_a_dial_that_failed_once(monkeypatch):
+    """The same budget on the non-streaming entry point, where titles, summaries
+    and skill steps live: they have no retry logic of their own, so this is the
+    only thing standing between a restarting endpoint and an empty answer.
+    """
+    monkeypatch.setenv("MODEL_API_MAX_RETRIES", "2")
+    monkeypatch.setenv("MODEL_API_RETRY_DELAY", "0")
+    registry = ModelRegistry()
+    registry.register(ModelConfig(
+        model_id="solo-a",
+        api_base="http://localhost:9999",
+        model_name="solo-a",
+        api_protocol="openai",
+        labels=["solo"],
+    ))
+    runtime = Runtime(model_registry=registry, tool_registry=ToolRegistry())
+    dead = DialTimeout("api.dead.example", 443, 30.0)
+    asked: list = []
+
+    def flaky(request, **kwargs):
+        asked.append(json.loads(request.data.decode("utf-8"))["model"])
+        if len(asked) == 1:
+            raise urllib.error.URLError(dead)
+        return _make_resp(json.dumps({
+            "choices": [{"message": {"role": "assistant", "content": "答案"}}],
+        }).encode("utf-8"))
+
+    with patch("urllib.request.urlopen", side_effect=flaky):
+        result = runtime.infer(InferenceRequest(
+            model_id="solo",
+            messages=[Message(role="user", content="材料")],
+            stream=False,
+        ))
+
+    assert result.success, result.error
+    assert asked == ["solo-a", "solo-a"], asked
+    assert registry.cluster_stats(registry.get("solo-a"))["cooling"] is False
+
+
+def test_a_dead_address_reports_every_send_it_made(monkeypatch):
+    """No pool to move to, so the chat at least learns what the wait cost: the
+    attempt count is what makes the sentence actionable, and the cooldown is what
+    keeps the next request from paying it again.
     """
     monkeypatch.setenv("MODEL_API_MAX_RETRIES", "2")
     monkeypatch.setenv("MODEL_API_RETRY_DELAY", "0")
@@ -820,17 +895,18 @@ def test_a_dead_address_named_once_still_reports_one_send(monkeypatch):
     assert not result.success
     # The error field is a sentence, so it starts with a capital.
     assert "no connection to api.dead.example:443 within 30s" in result.error.lower()
-    assert "(1 attempt, not retried)" in result.error, result.error
-    assert dials == ["solo-a"], dials
+    assert "(3 attempts, 2 retried after backoff)" in result.error, result.error
+    assert dials == ["solo-a"] * 3, dials
     assert registry.cluster_stats(registry.get("solo-a"))["cooling"] is True
 
 
-def test_infer_moves_on_the_first_failed_dial(monkeypatch):
-    """Same verdict on the non-streaming entry point, at the first send.
+def test_infer_cools_a_dead_address_after_its_retry_budget(monkeypatch):
+    """Same budget on the non-streaming entry point.
 
     Titles, summaries, memories and skill steps all come through here with no
-    retry logic of their own: a dead endpoint used to cost them the full read
-    budget, replayed, before the answer came back empty.
+    retry logic of their own: they get the transport's retries, and when those
+    are spent without ever reaching the endpoint the pool moves on for the next
+    round instead of walking into the same dead address again.
     """
     monkeypatch.setenv("MODEL_API_MAX_RETRIES", "2")
     monkeypatch.setenv("MODEL_API_RETRY_DELAY", "0")
@@ -866,7 +942,7 @@ def test_infer_moves_on_the_first_failed_dial(monkeypatch):
         ))
 
     assert result.success, result.error
-    assert asked == ["helper-a", "helper-b"], asked
+    assert asked == ["helper-a"] * 3 + ["helper-b"], asked
     assert registry.cluster_stats(registry.get("helper-a"))["cooling"] is True
 
 

@@ -35,11 +35,11 @@ Timeouts are the other half of this module.  ``urlopen(timeout=...)`` hands one
 number to the socket, and that number then governs the dial (TCP, TLS, any
 proxy CONNECT) *and* every read -- so a link that is down and a model that is
 still computing surface as the same exception after the same wait.
-``MODEL_API_CONNECT_TIMEOUT`` separates them for the sends this module makes:
-the dial gets a short budget of its own, and a dial that expires is reported as
-a :class:`DialTimeout`, because nothing was sent and nothing can be running on
-the other end.  Other urllib users in this process (MCP, ASR, the tunnel) keep
-the single-budget behaviour they were written against.
+``MODEL_API_CONNECT_TIMEOUT`` gives the dial a short budget of its own for the
+sends this module makes, and a dial that expires is reported as a
+:class:`DialTimeout` so the caller can say which half of the call it waited on.
+Other urllib users in this process (MCP, ASR, the tunnel) keep the
+single-budget behaviour they were written against.
 
 """
 
@@ -116,10 +116,8 @@ class DialTimeout(socket.timeout):
     """A dial that never completed: ``MODEL_API_CONNECT_TIMEOUT`` expired.
 
     It subclasses ``socket.timeout`` so every existing "is this a timeout?"
-    answer stays the same, and it carries the phase that expired so the caller
-    can name what actually happened instead of quoting the read budget.  The
-    difference matters for judgement: on a dial nothing was sent, so nothing can
-    be running -- and nothing can have been billed -- on the other end.
+    answer stays the same, and it carries the phase that expired: before it, a
+    black hole and a slow answer were the same sentence quoting the same number.
     """
 
     def __init__(self, host, port, seconds):
